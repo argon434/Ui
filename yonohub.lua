@@ -4,10 +4,12 @@ local UIS = game:GetService("UserInputService")
 local YonohubHeader = {}
 YonohubHeader.__index = YonohubHeader
 
-local DefaultColors = {
+local Colors = {
 	HeaderBg = Color3.fromRGB(30, 30, 36),
-	ButtonBg = Color3.fromRGB(40, 40, 48),
-	ButtonHover = Color3.fromRGB(52, 52, 64),
+	PanelBg = Color3.fromRGB(25, 25, 31),
+	RowBg = Color3.fromRGB(33, 33, 40),
+	BtnBg = Color3.fromRGB(40, 40, 48),
+	BtnHover = Color3.fromRGB(54, 54, 66),
 	Divider = Color3.fromRGB(52, 52, 62),
 	Accent = Color3.fromRGB(59, 130, 246),
 	ActiveAccent = Color3.fromRGB(16, 185, 129),
@@ -16,17 +18,26 @@ local DefaultColors = {
 	CloseHover = Color3.fromRGB(220, 60, 60),
 }
 
-local function addCorner(inst, radius)
+local function addCorner(inst, r)
 	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius)
+	c.CornerRadius = UDim.new(0, r)
 	c.Parent = inst
 	return c
 end
 
-local function tween(inst, props, duration)
+local function addStroke(inst, col, thick)
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = thick or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = inst
+	return s
+end
+
+local function tween(inst, props, dur)
 	local t = TweenService:Create(
 		inst,
-		TweenInfo.new(duration or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		TweenInfo.new(dur or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
 		props
 	)
 	t:Play()
@@ -35,51 +46,49 @@ end
 
 --[[
 	Options:
-	- Parent (Instance): Parent frame/gui untuk header (wajib/disarankan)
-	- DragTarget (Instance): Frame utama yang ikut ter-drag saat header digeser (default: Parent)
-	- Title (string): Judul utama header (default: "YONOHUB")
-	- Subtitle (string): Subjudul / status awal (default: "Ready")
-	- Height (number): Tinggi header dalam px (default: 44)
-	- CornerRadius (number): Radius sudut atas (default: 10)
-	- ShowMinimize (boolean): Tampilkan tombol minimize (default: true)
-	- ShowClose (boolean): Tampilkan tombol close (default: true)
-	- AccentColor (Color3): Warna aksen pill/indikator
-	- OnMinimize (function(isMinimized)): Callback saat tombol minimize diklik
-	- OnClose (function()): Callback saat tombol close diklik
-	- OnDragEnd (function(newPosition)): Callback opsional saat selesai drag
+	- Parent (Instance): Parent frame/gui
+	- DragTarget (Instance): Frame yang digeser saat header di-drag (default: Parent)
+	- Title (string): Judul utama (default: "YONOHUB")
+	- Subtitle (string): Subjudul / status (default: "Ready")
+	- Height (number): Tinggi header (default: 44)
+	- CornerRadius (number): Radius sudut (default: 10)
+	- AccentColor (Color3): Warna aksen utama
+	- OnSettingClick (function(isOpen)): Dipanggil saat tombol Setting diklik
+	- OnMinimize (function(isMinimized)): Dipanggil saat tombol Minimize diklik
+	- OnClose (function()): Dipanggil saat tombol Close diklik
+	- OnToggleOption (function(key, val)): Dipanggil saat opsi cepat di popup Setting diubah
 ]]
 function YonohubHeader.new(options)
 	options = options or {}
 	local parent = options.Parent
-	assert(parent and typeof(parent) == "Instance", "[YonohubHeader]: 'Parent' instance diperlukan.")
+	assert(parent and typeof(parent) == "Instance", "[YonohubHeader]: 'Parent' diperlukan.")
 
 	local dragTarget = options.DragTarget or parent
 	local height = tonumber(options.Height) or 44
 	local radius = tonumber(options.CornerRadius) or 10
-	local showMinimize = options.ShowMinimize ~= false
-	local showClose = options.ShowClose ~= false
-	local accentColor = options.AccentColor or DefaultColors.Accent
+	local accentColor = options.AccentColor or Colors.Accent
 
 	local self = setmetatable({
 		Parent = parent,
 		DragTarget = dragTarget,
 		Height = height,
 		IsMinimized = false,
+		IsSettingOpen = false,
 		IsActive = false,
 		Connections = {},
 	}, YonohubHeader)
 
-	local function track(conn)
-		table.insert(self.Connections, conn)
-		return conn
+	local function track(c)
+		table.insert(self.Connections, c)
+		return c
 	end
 
-	-- Main Header Frame
+	-- Main Header
 	local header = Instance.new("Frame")
 	header.Name = "YonohubHeader"
 	header.Size = UDim2.new(1, 0, 0, height)
 	header.Position = UDim2.fromOffset(0, 0)
-	header.BackgroundColor3 = DefaultColors.HeaderBg
+	header.BackgroundColor3 = Colors.HeaderBg
 	header.BorderSizePixel = 0
 	header.Active = true
 	header.ZIndex = 10
@@ -87,33 +96,30 @@ function YonohubHeader.new(options)
 	addCorner(header, radius)
 	self.Frame = header
 
-	-- Menutupi sudut bawah agar menyatu dengan panel konten di bawahnya
 	local bottomFill = Instance.new("Frame")
 	bottomFill.Name = "BottomFill"
 	bottomFill.Size = UDim2.new(1, 0, 0, radius)
 	bottomFill.Position = UDim2.new(0, 0, 1, -radius)
-	bottomFill.BackgroundColor3 = DefaultColors.HeaderBg
+	bottomFill.BackgroundColor3 = Colors.HeaderBg
 	bottomFill.BorderSizePixel = 0
 	bottomFill.ZIndex = 9
 	bottomFill.Parent = header
 	self.BottomFill = bottomFill
 
-	-- Garis pemisah bawah
 	local divider = Instance.new("Frame")
 	divider.Name = "Divider"
 	divider.Size = UDim2.new(1, 0, 0, 1)
 	divider.Position = UDim2.new(0, 0, 1, -1)
-	divider.BackgroundColor3 = DefaultColors.Divider
+	divider.BackgroundColor3 = Colors.Divider
 	divider.BorderSizePixel = 0
 	divider.ZIndex = 11
 	divider.Parent = header
 	self.Divider = divider
 
-	-- Indikator aksen kiri ala Rayfield
 	local accentBar = Instance.new("Frame")
 	accentBar.Name = "AccentBar"
-	accentBar.Size = UDim2.fromOffset(4, math.clamp(height - 24, 14, 24))
-	accentBar.Position = UDim2.fromOffset(12, math.floor((height - accentBar.Size.Y.Offset) / 2))
+	accentBar.Size = UDim2.fromOffset(4, 18)
+	accentBar.Position = UDim2.fromOffset(12, math.floor((height - 18) / 2))
 	accentBar.BackgroundColor3 = accentColor
 	accentBar.BorderSizePixel = 0
 	accentBar.ZIndex = 11
@@ -121,47 +127,59 @@ function YonohubHeader.new(options)
 	addCorner(accentBar, 2)
 	self.AccentBar = accentBar
 
-	-- Hitung ruang kanan untuk tombol kontrol
+	-- Urutan kanan ke kiri: [Close] <- [Minimize] <- [Setting]
 	local rightOffset = 10
-	local closeBtn, minBtn
 
-	if showClose then
-		closeBtn = Instance.new("TextButton")
-		closeBtn.Name = "CloseButton"
-		closeBtn.Size = UDim2.fromOffset(24, 24)
-		closeBtn.Position = UDim2.new(1, -(rightOffset + 24), 0.5, -12)
-		closeBtn.BackgroundColor3 = DefaultColors.ButtonBg
-		closeBtn.Text = "×"
-		closeBtn.TextColor3 = DefaultColors.TextMain
-		closeBtn.Font = Enum.Font.GothamBold
-		closeBtn.TextSize = 15
-		closeBtn.BorderSizePixel = 0
-		closeBtn.AutoButtonColor = false
-		closeBtn.ZIndex = 12
-		closeBtn.Parent = header
-		addCorner(closeBtn, 6)
-		self.CloseButton = closeBtn
-		rightOffset += 28
-	end
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Name = "CloseButton"
+	closeBtn.Size = UDim2.fromOffset(24, 24)
+	closeBtn.Position = UDim2.new(1, -(rightOffset + 24), 0.5, -12)
+	closeBtn.BackgroundColor3 = Colors.BtnBg
+	closeBtn.Text = "×"
+	closeBtn.TextColor3 = Colors.TextMain
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 15
+	closeBtn.BorderSizePixel = 0
+	closeBtn.AutoButtonColor = false
+	closeBtn.ZIndex = 12
+	closeBtn.Parent = header
+	addCorner(closeBtn, 6)
+	self.CloseButton = closeBtn
+	rightOffset += 28
 
-	if showMinimize then
-		minBtn = Instance.new("TextButton")
-		minBtn.Name = "MinimizeButton"
-		minBtn.Size = UDim2.fromOffset(24, 24)
-		minBtn.Position = UDim2.new(1, -(rightOffset + 24), 0.5, -12)
-		minBtn.BackgroundColor3 = DefaultColors.ButtonBg
-		minBtn.Text = "—"
-		minBtn.TextColor3 = DefaultColors.TextMain
-		minBtn.Font = Enum.Font.GothamBold
-		minBtn.TextSize = 12
-		minBtn.BorderSizePixel = 0
-		minBtn.AutoButtonColor = false
-		minBtn.ZIndex = 12
-		minBtn.Parent = header
-		addCorner(minBtn, 6)
-		self.MinimizeButton = minBtn
-		rightOffset += 28
-	end
+	local minBtn = Instance.new("TextButton")
+	minBtn.Name = "MinimizeButton"
+	minBtn.Size = UDim2.fromOffset(24, 24)
+	minBtn.Position = UDim2.new(1, -(rightOffset + 24), 0.5, -12)
+	minBtn.BackgroundColor3 = Colors.BtnBg
+	minBtn.Text = "—"
+	minBtn.TextColor3 = Colors.TextMain
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 12
+	minBtn.BorderSizePixel = 0
+	minBtn.AutoButtonColor = false
+	minBtn.ZIndex = 12
+	minBtn.Parent = header
+	addCorner(minBtn, 6)
+	self.MinimizeButton = minBtn
+	rightOffset += 28
+
+	local settingBtn = Instance.new("TextButton")
+	settingBtn.Name = "SettingButton"
+	settingBtn.Size = UDim2.fromOffset(24, 24)
+	settingBtn.Position = UDim2.new(1, -(rightOffset + 24), 0.5, -12)
+	settingBtn.BackgroundColor3 = Colors.BtnBg
+	settingBtn.Text = "⚙"
+	settingBtn.TextColor3 = Colors.TextMain
+	settingBtn.Font = Enum.Font.GothamBold
+	settingBtn.TextSize = 13
+	settingBtn.BorderSizePixel = 0
+	settingBtn.AutoButtonColor = false
+	settingBtn.ZIndex = 12
+	settingBtn.Parent = header
+	addCorner(settingBtn, 6)
+	self.SettingButton = settingBtn
+	rightOffset += 28
 
 	local textLeft = 22
 	local textWidthOffset = -(textLeft + rightOffset + 6)
@@ -172,7 +190,7 @@ function YonohubHeader.new(options)
 	titleLabel.Position = UDim2.fromOffset(textLeft, 6)
 	titleLabel.BackgroundTransparency = 1
 	titleLabel.Text = tostring(options.Title or "YONOHUB")
-	titleLabel.TextColor3 = DefaultColors.TextMain
+	titleLabel.TextColor3 = Colors.TextMain
 	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 	titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
 	titleLabel.Font = Enum.Font.GothamBold
@@ -187,7 +205,7 @@ function YonohubHeader.new(options)
 	subtitleLabel.Position = UDim2.fromOffset(textLeft, 24)
 	subtitleLabel.BackgroundTransparency = 1
 	subtitleLabel.Text = tostring(options.Subtitle or "Ready")
-	subtitleLabel.TextColor3 = DefaultColors.TextMuted
+	subtitleLabel.TextColor3 = Colors.TextMuted
 	subtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
 	subtitleLabel.TextTruncate = Enum.TextTruncate.AtEnd
 	subtitleLabel.Font = Enum.Font.Gotham
@@ -196,36 +214,108 @@ function YonohubHeader.new(options)
 	subtitleLabel.Parent = header
 	self.SubtitleLabel = subtitleLabel
 
-	-- Event tombol Minimize
-	if minBtn then
-		track(minBtn.MouseEnter:Connect(function()
-			tween(minBtn, { BackgroundColor3 = DefaultColors.ButtonHover })
-		end))
-		track(minBtn.MouseLeave:Connect(function()
-			tween(minBtn, { BackgroundColor3 = DefaultColors.ButtonBg })
-		end))
-		track(minBtn.MouseButton1Click:Connect(function()
-			self:SetMinimized(not self.IsMinimized)
-			if type(options.OnMinimize) == "function" then
-				task.spawn(pcall, options.OnMinimize, self.IsMinimized)
+	-- Popup Setting kecil di bawah tombol Setting
+	local popup = Instance.new("Frame")
+	popup.Name = "SettingPopup"
+	popup.Size = UDim2.fromOffset(172, 92)
+	popup.Position = UDim2.new(1, -180, 0, height + 4)
+	popup.BackgroundColor3 = Colors.PanelBg
+	popup.BorderSizePixel = 0
+	popup.Visible = false
+	popup.ZIndex = 30
+	popup.Parent = parent
+	addCorner(popup, 8)
+	addStroke(popup, Colors.Divider, 1)
+	self.SettingPopup = popup
+
+	local popLayout = Instance.new("UIListLayout")
+	popLayout.Padding = UDim.new(0, 4)
+	popLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	popLayout.Parent = popup
+
+	local popPad = Instance.new("UIPadding")
+	popPad.PaddingTop = UDim.new(0, 6)
+	popPad.PaddingBottom = UDim.new(0, 6)
+	popPad.PaddingLeft = UDim.new(0, 6)
+	popPad.PaddingRight = UDim.new(0, 6)
+	popPad.Parent = popup
+
+	local function makeQuickOption(key, labelText, initialOn, order)
+		local stateOn = initialOn == true
+		local btn = Instance.new("TextButton")
+		btn.Name = "Opt_" .. key
+		btn.LayoutOrder = order
+		btn.Size = UDim2.new(1, 0, 0, 24)
+		btn.BackgroundColor3 = Colors.RowBg
+		btn.Text = labelText .. ": " .. (stateOn and "ON" or "OFF")
+		btn.TextColor3 = stateOn and Colors.TextMain or Colors.TextMuted
+		btn.Font = Enum.Font.GothamSemibold
+		btn.TextSize = 10
+		btn.BorderSizePixel = 0
+		btn.AutoButtonColor = false
+		btn.ZIndex = 31
+		btn.Parent = popup
+		addCorner(btn, 5)
+		addStroke(btn, Colors.Divider, 1)
+
+		btn.MouseButton1Click:Connect(function()
+			stateOn = not stateOn
+			btn.Text = labelText .. ": " .. (stateOn and "ON" or "OFF")
+			btn.TextColor3 = stateOn and Colors.TextMain or Colors.TextMuted
+			if type(options.OnToggleOption) == "function" then
+				task.spawn(pcall, options.OnToggleOption, key, stateOn)
 			end
-		end))
+		end)
+		return btn
 	end
 
-	-- Event tombol Close
-	if closeBtn then
-		track(closeBtn.MouseEnter:Connect(function()
-			tween(closeBtn, { BackgroundColor3 = DefaultColors.CloseHover })
-		end))
-		track(closeBtn.MouseLeave:Connect(function()
-			tween(closeBtn, { BackgroundColor3 = DefaultColors.ButtonBg })
-		end))
-		track(closeBtn.MouseButton1Click:Connect(function()
-			if type(options.OnClose) == "function" then
-				task.spawn(pcall, options.OnClose)
-			end
-		end))
-	end
+	makeQuickOption("Toast", "Toast", options.ShowToast ~= false, 1)
+	makeQuickOption("Floating", "Float Btn", options.ShowFloating ~= false, 2)
+	makeQuickOption("Stats", "Live Stats", options.ShowStats ~= false, 3)
+
+	-- Hover & Click Events
+	track(settingBtn.MouseEnter:Connect(function()
+		if not self.IsSettingOpen then
+			tween(settingBtn, { BackgroundColor3 = Colors.BtnHover })
+		end
+	end))
+	track(settingBtn.MouseLeave:Connect(function()
+		if not self.IsSettingOpen then
+			tween(settingBtn, { BackgroundColor3 = Colors.BtnBg })
+		end
+	end))
+	track(settingBtn.MouseButton1Click:Connect(function()
+		self:SetSettingOpen(not self.IsSettingOpen)
+		if type(options.OnSettingClick) == "function" then
+			task.spawn(pcall, options.OnSettingClick, self.IsSettingOpen)
+		end
+	end))
+
+	track(minBtn.MouseEnter:Connect(function()
+		tween(minBtn, { BackgroundColor3 = Colors.BtnHover })
+	end))
+	track(minBtn.MouseLeave:Connect(function()
+		tween(minBtn, { BackgroundColor3 = Colors.BtnBg })
+	end))
+	track(minBtn.MouseButton1Click:Connect(function()
+		self:SetMinimized(not self.IsMinimized)
+		if type(options.OnMinimize) == "function" then
+			task.spawn(pcall, options.OnMinimize, self.IsMinimized)
+		end
+	end))
+
+	track(closeBtn.MouseEnter:Connect(function()
+		tween(closeBtn, { BackgroundColor3 = Colors.CloseHover })
+	end))
+	track(closeBtn.MouseLeave:Connect(function()
+		tween(closeBtn, { BackgroundColor3 = Colors.BtnBg })
+	end))
+	track(closeBtn.MouseButton1Click:Connect(function()
+		self:SetSettingOpen(false)
+		if type(options.OnClose) == "function" then
+			task.spawn(pcall, options.OnClose)
+		end
+	end))
 
 	-- Dragging pada DragTarget
 	local draggingInput = nil
@@ -242,10 +332,9 @@ function YonohubHeader.new(options)
 
 	track(UIS.InputChanged:Connect(function(input)
 		if not draggingInput then return end
-		local isSamePointer = (input == draggingInput)
+		local same = (input == draggingInput)
 			or (draggingInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
-		if not isSamePointer then return end
-
+		if not same then return end
 		local delta = input.Position - dragStartPos
 		dragTarget.Position = UDim2.new(
 			targetStartPos.X.Scale,
@@ -258,13 +347,28 @@ function YonohubHeader.new(options)
 	track(UIS.InputEnded:Connect(function(input)
 		if draggingInput == input then
 			draggingInput = nil
-			if type(options.OnDragEnd) == "function" then
-				task.spawn(pcall, options.OnDragEnd, dragTarget.Position)
-			end
 		end
 	end))
 
 	return self
+end
+
+function YonohubHeader:SetSettingOpen(open)
+	self.IsSettingOpen = open == true
+	self.SettingPopup.Visible = self.IsSettingOpen
+	tween(self.SettingButton, {
+		BackgroundColor3 = self.IsSettingOpen and Colors.Accent or Colors.BtnBg,
+	})
+end
+
+function YonohubHeader:SetMinimized(min)
+	self.IsMinimized = min == true
+	if self.IsMinimized then
+		self:SetSettingOpen(false)
+	end
+	self.MinimizeButton.Text = self.IsMinimized and "+" or "—"
+	self.BottomFill.Visible = not self.IsMinimized
+	self.Divider.Visible = not self.IsMinimized
 end
 
 function YonohubHeader:SetTitle(text)
@@ -278,28 +382,13 @@ end
 function YonohubHeader:SetActive(active)
 	self.IsActive = active == true
 	tween(self.AccentBar, {
-		BackgroundColor3 = self.IsActive and DefaultColors.ActiveAccent or DefaultColors.Accent,
+		BackgroundColor3 = self.IsActive and Colors.ActiveAccent or Colors.Accent,
 	})
 end
 
-function YonohubHeader:SetAccentColor(color)
-	if typeof(color) == "Color3" then
-		self.AccentBar.BackgroundColor3 = color
-	end
-end
-
-function YonohubHeader:SetMinimized(minimized)
-	self.IsMinimized = minimized == true
-	if self.MinimizeButton then
-		self.MinimizeButton.Text = self.IsMinimized and "+" or "—"
-	end
-	self.BottomFill.Visible = not self.IsMinimized
-	self.Divider.Visible = not self.IsMinimized
-end
-
 function YonohubHeader:Destroy()
-	for _, conn in ipairs(self.Connections) do
-		pcall(function() conn:Disconnect() end)
+	for _, c in ipairs(self.Connections) do
+		pcall(function() c:Disconnect() end)
 	end
 	table.clear(self.Connections)
 	if self.Frame and self.Frame.Parent then
