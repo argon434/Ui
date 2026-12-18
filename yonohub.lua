@@ -2267,6 +2267,7 @@ function YonohubGui.new(options)
 		inst.BackgroundTransparency = math.max(p, baseTransp[inst])
 	end
 
+	-- Hemat register lokal: hindari tabel raksasa berisi banyak variabel lokal
 	function controller:SetTransparency(percent, shouldSave)
 		local pct = math.clamp(tonumber(percent) or 0, 0, 90)
 		currentTransparencyPercent = pct
@@ -2274,12 +2275,21 @@ function YonohubGui.new(options)
 		opacityFill.Size = UDim2.fromScale(p / 0.9, 1)
 		opacityLabel.Text = ("Transparency: %d%%"):format(math.floor(pct + 0.5))
 
-		local singles = {
-			frame, headerBar, headerFix, themeCard, opacityCard, miscCard,
-			extraSettingCard, statsSettingCard, resetAllCard, liveStatsBar, profileCard,
+		applyTransp(frame, p)
+		applyTransp(headerBar, p)
+		applyTransp(headerFix, p)
+		applyTransp(liveStatsBar, p)
+		applyTransp(profileCard, p)
+
+		local settingNames = {
+			"ThemeCard", "OpacityCard", "MiscCard",
+			"ExtraSettingCard", "StatsSettingCard", "ResetAllCard",
 		}
-		for _, inst in ipairs(singles) do
-			applyTransp(inst, p)
+		for _, sName in ipairs(settingNames) do
+			local card = settingPage:FindFirstChild(sName)
+			if card then
+				applyTransp(card, p)
+			end
 		end
 
 		local groups = {
