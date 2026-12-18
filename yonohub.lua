@@ -73,6 +73,14 @@ local PalettePresets = {
 	Color3.fromRGB(236, 72, 153),
 }
 
+local ToastColors = {
+	success = Color3.fromRGB(16, 185, 129),
+	warn = Color3.fromRGB(234, 179, 8),
+	error = Color3.fromRGB(239, 68, 68),
+}
+
+local DEFAULT_CONFIG_DIR = "YonohubGui_Configs"
+
 local function safeCall(fn, ...)
 	if type(fn) ~= "function" then return end
 	local ok, err = pcall(fn, ...)
@@ -125,6 +133,56 @@ local function lightenColor(color, amount)
 		math.clamp(color.G + (1 - color.G) * amount, 0, 1),
 		math.clamp(color.B + (1 - color.B) * amount, 0, 1)
 	)
+end
+
+local function colorToTable(c)
+	return { r = c.R, g = c.G, b = c.B }
+end
+
+local function tableToColor(t)
+	if type(t) == "table" and type(t.r) == "number" and type(t.g) == "number" and type(t.b) == "number" then
+		return Color3.new(math.clamp(t.r, 0, 1), math.clamp(t.g, 0, 1), math.clamp(t.b, 0, 1))
+	end
+	return nil
+end
+
+local function keyToName(k)
+	if typeof(k) == "EnumItem" then
+		return k.Name
+	end
+	return nil
+end
+
+local function nameToKey(n)
+	if typeof(n) == "EnumItem" then
+		return n
+	end
+	if type(n) ~= "string" then
+		return nil
+	end
+	local ok, k = pcall(function()
+		return Enum.KeyCode[n]
+	end)
+	if ok and typeof(k) == "EnumItem" then
+		return k
+	end
+	return nil
+end
+
+local function sanitizeConfigName(name)
+	local s = tostring(name or "")
+	s = string.gsub(s, "[^%w_%-]", "_")
+	return s
+end
+
+local function ensureConfigDir(dirPath)
+	local targetDir = dirPath or DEFAULT_CONFIG_DIR
+	if type(isfolder) == "function" and type(makefolder) == "function" then
+		local ok, exists = pcall(isfolder, targetDir)
+		if ok and not exists then
+			pcall(makefolder, targetDir)
+		end
+	end
 end
 
 local function attachButtonBounce(btn, opts)
@@ -231,6 +289,13 @@ local function getPingMs()
 	end)
 	if ok and type(pingVal) == "number" and pingVal > 0 then
 		return math.floor(pingVal + 0.5)
+	end
+
+	local ok2, p2 = pcall(function()
+		return Players.LocalPlayer:GetNetworkPing() * 1000
+	end)
+	if ok2 and type(p2) == "number" and p2 > 0 then
+		return math.floor(p2 + 0.5)
 	end
 	return nil
 end
@@ -426,6 +491,7 @@ function YonohubGui.new(options)
 	local saveThemeEnabled = options.SaveTheme ~= false
 	local savePositionEnabled = options.SavePosition ~= false
 	local saveKey = options.SaveKey or tostring(game.PlaceId)
+	local configDir = options.ConfigFolder or DEFAULT_CONFIG_DIR
 	local autoFitHeight = options.AutoFitHeight == true
 	local sideLightsEnabled = options.SideLights ~= false
 	local centerOnStart = options.CenterOnStart ~= false
@@ -439,6 +505,7 @@ function YonohubGui.new(options)
 		if prevCtrl and prevCtrl.ScreenGui and prevCtrl.ScreenGui.Parent then
 			prevCtrl:SetVisible(true)
 			prevCtrl:Notify("YonohubGui sudah aktif")
+			env._YonohubGuiActive = prevCtrl
 			return prevCtrl
 		end
 	else
@@ -465,6 +532,33 @@ function YonohubGui.new(options)
 		end
 		if type(savedData.ShowLiveStats) == "boolean" then
 			showLiveStats = savedData.ShowLiveStats
+		end
+	end
+
+	local savedValues = (savedData and type(savedData.Values) == "table") and savedData.Values or {}
+	local persistIds = {}
+	local usedIds = {}
+
+	local function uniqueId(base)
+		local id = tostring(base)
+		if usedIds[id] then
+			warn("[YonohubGui] Id duplikat: '" .. id .. "', otomatis diganti")
+			local n = 2
+			while usedIds[id .. "_" .. n] do
+				n += 1
+			end
+			id = id .. "_" .. n
+		end
+		usedIds[id] = true
+		return id
+	end
+
+	local listeners = { ThemeChanged = {}, VisibleChanged = {}, Minimized = {} }
+	local function fireEvent(name, ...)
+		local bucket = listeners[name]
+		if not bucket then return end
+		for _, cb in ipairs(bucket) do
+			task.spawn(safeCall, cb, ...)
 		end
 	end
 
@@ -503,7 +597,6 @@ function YonohubGui.new(options)
 	local baseMinHeight = headerHeight
 
 	local mainContentHeight = 0
-	local settingContentHeight = 82 + 6 + 38 + 6 + 38 + 6 + 32 + 6 + 32 + 6 + 32
 	local manualResizeActive = false
 
 	local function getLiveBarSpace()
@@ -764,7 +857,6 @@ function YonohubGui.new(options)
 	liveBadgeText.ZIndex = 7
 	liveBadgeText.Parent = liveBadge
 
-	-- Tombol Setting di samping tombol Minimize
 	local settingBtn = Instance.new("TextButton")
 	settingBtn.Name = "SettingButton"
 	settingBtn.Size = UDim2.fromOffset(26, 26)
@@ -795,7 +887,6 @@ function YonohubGui.new(options)
 		tween(settingBtnStroke, { Color = isSettingOpen and accentBar.BackgroundColor3 or lightenColor(DefaultTheme.Stroke, 0.2) }, 0.14)
 	end)
 
-	-- Tombol Minimize
 	local minimizeBtn = Instance.new("TextButton")
 	minimizeBtn.Name = "MinimizeButton"
 	minimizeBtn.Size = UDim2.fromOffset(26, 26)
@@ -907,6 +998,25 @@ function YonohubGui.new(options)
 	settingPage.ZIndex = 12
 	settingPage.Parent = content
 	applyPageStrokePadding(settingPage)
+
+	local settingLayout = Instance.new("UIListLayout")
+	settingLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	settingLayout.Padding = UDim.new(0, 6)
+	settingLayout.Parent = settingPage
+
+	local settingOrderCounter = 100
+	local scheduleTransp = function() end
+
+	settingPage.ChildAdded:Connect(function(child)
+		if child:IsA("GuiObject") and child.LayoutOrder == 0 then
+			settingOrderCounter += 1
+			child.LayoutOrder = settingOrderCounter
+		end
+		scheduleTransp()
+	end)
+	mainPage.ChildAdded:Connect(function()
+		scheduleTransp()
+	end)
 
 	local currentThemeName = "Default"
 	local currentAccentColor = DefaultTheme.Accent
@@ -1449,6 +1559,8 @@ function YonohubGui.new(options)
 				end)
 			end
 		end
+
+		fireEvent("Minimized", isMinimized)
 	end
 
 	local function syncPanelHeight(forceFit)
@@ -1522,7 +1634,7 @@ function YonohubGui.new(options)
 	end
 
 	local activeToast = nil
-	local function notify(msg)
+	local function notify(msg, kind, duration)
 		if isDestroyed or not showToast or not gui.Parent then return end
 		if activeToast and activeToast.Parent then
 			activeToast:Destroy()
@@ -1536,7 +1648,7 @@ function YonohubGui.new(options)
 		toast.Parent = gui
 		activeToast = toast
 		addCorner(toast, 8)
-		addStroke(toast, accentBar.BackgroundColor3, 1.3)
+		addStroke(toast, ToastColors[kind] or accentBar.BackgroundColor3, 1.3)
 
 		local tLabel = Instance.new("TextLabel")
 		tLabel.Size = UDim2.new(1, -18, 1, 0)
@@ -1551,7 +1663,7 @@ function YonohubGui.new(options)
 		tLabel.Parent = toast
 
 		tween(toast, { Position = UDim2.new(1, -234, 1, -56) }, 0.2)
-		task.delay(1.8, function()
+		task.delay(tonumber(duration) or 1.8, function()
 			if not toast.Parent then return end
 			local outTween = tween(toast, { Position = UDim2.new(1, 20, 1, -56) }, 0.2)
 			outTween.Completed:Connect(function()
@@ -1606,6 +1718,7 @@ function YonohubGui.new(options)
 	local sliderFills = {}
 	local sliderRows = {}
 	local sliderResetters = {}
+	local sliderLabelSetters = {}
 	local extraSliderSetters = {}
 	local extraToggleRows = {}
 	local extraToggleStates = {}
@@ -1619,6 +1732,7 @@ function YonohubGui.new(options)
 	local extraLabels = {}
 	local extraLabelSetters = {}
 	local extraSections = {}
+	local extraDividerLines = {}
 	local extraInputBoxes = {}
 	local extraInputValues = {}
 	local extraInputSetters = {}
@@ -1628,6 +1742,7 @@ function YonohubGui.new(options)
 	local extraDropdownBtns = {}
 	local extraDropdownStrokes = {}
 	local extraDropdownOptionSetters = {}
+	local extraDropdownSetters = {}
 	local extraDropdownResetters = {}
 	local extraMultiDropdowns = {}
 	local extraMultiDropdownValues = {}
@@ -1635,11 +1750,13 @@ function YonohubGui.new(options)
 	local extraMultiDropdownStrokes = {}
 	local extraMultiDropdownRefreshers = {}
 	local extraMultiDropdownOptionSetters = {}
+	local extraMultiDropdownSetters = {}
 	local extraMultiDropdownResetters = {}
 	local extraKeybinds = {}
 	local extraKeybindValues = {}
 	local extraKeybindBtns = {}
 	local extraKeybindStrokes = {}
+	local extraKeybindSetters = {}
 	local extraKeybindResetters = {}
 	local extraColorPickers = {}
 	local extraColorValues = {}
@@ -1653,6 +1770,7 @@ function YonohubGui.new(options)
 	local function bindSafeTap(targetFrame, actionBtn, onTap)
 		local lastClock = 0
 		local function fire(xPos)
+			if targetFrame:FindFirstChild("DisabledOverlay") then return end
 			local now = os.clock()
 			if now - lastClock < 0.14 then return end
 			lastClock = now
@@ -1699,6 +1817,32 @@ function YonohubGui.new(options)
 		end)
 	end
 
+	local function snapshotSerializable()
+		local out = {}
+		for k, v in pairs(extraToggleStates) do out[k] = v end
+		for k, v in pairs(sliderValues) do out[k] = v end
+		for k, v in pairs(extraInputValues) do out[k] = v end
+		for k, v in pairs(extraDropdownValues) do out[k] = v end
+		for k, v in pairs(extraMultiDropdownValues) do out[k] = v end
+		for k, v in pairs(extraKeybindValues) do out[k] = keyToName(v) or "Unknown" end
+		for k, v in pairs(extraColorValues) do out[k] = colorToTable(v) end
+		return out
+	end
+
+	local function collectPersisted()
+		local out = {}
+		for k, v in pairs(savedValues) do
+			out[k] = v
+		end
+		local snap = snapshotSerializable()
+		for id in pairs(persistIds) do
+			if snap[id] ~= nil then
+				out[id] = snap[id]
+			end
+		end
+		return out
+	end
+
 	local function saveSettingsNow()
 		if not saveThemeEnabled then return end
 		persistSavedSettings(saveKey, {
@@ -1708,6 +1852,7 @@ function YonohubGui.new(options)
 			ShowFloatingButton = showFloatingButton,
 			SideLights = sideLightsEnabled,
 			ShowLiveStats = showLiveStats,
+			Values = collectPersisted(),
 			PosXScale = savePositionEnabled and root.Position.X.Scale or nil,
 			PosXOffset = savePositionEnabled and root.Position.X.Offset or nil,
 			PosYScale = savePositionEnabled and root.Position.Y.Scale or nil,
@@ -1717,6 +1862,28 @@ function YonohubGui.new(options)
 			FloatYScale = (savePositionEnabled and floatBtnRef) and floatBtnRef.Position.Y.Scale or nil,
 			FloatYOffset = (savePositionEnabled and floatBtnRef) and floatBtnRef.Position.Y.Offset or nil,
 		})
+	end
+
+	local saveQueued = false
+	local function queueSave()
+		if saveQueued then return end
+		saveQueued = true
+		task.delay(0.6, function()
+			saveQueued = false
+			if not isDestroyed then
+				saveSettingsNow()
+			end
+		end)
+	end
+
+	local function markPersist(id)
+		persistIds[id] = true
+	end
+
+	local function touch(id)
+		if persistIds[id] then
+			queueSave()
+		end
 	end
 
 	local function refreshChipVisual()
@@ -1773,6 +1940,18 @@ function YonohubGui.new(options)
 		Palette = PalettePresets,
 	}
 
+	local transpQueued = false
+	scheduleTransp = function()
+		if transpQueued or currentTransparencyPercent <= 0 then return end
+		transpQueued = true
+		task.defer(function()
+			transpQueued = false
+			if not isDestroyed then
+				controller:SetTransparency(currentTransparencyPercent, false)
+			end
+		end)
+	end
+
 	-- === METHOD HUB & STATE ===
 	function controller:GetActiveState()
 		return hubActive
@@ -1800,8 +1979,15 @@ function YonohubGui.new(options)
 		return customStatus or (hubActive and activeSubtitle or idleSubtitle)
 	end
 
-	function controller:Notify(text)
-		notify(text)
+	function controller:Notify(text, kind, duration)
+		if type(text) == "table" then
+			local title = text.Title and tostring(text.Title) or ""
+			local contentMsg = text.Content and tostring(text.Content) or ""
+			local combined = (title ~= "" and contentMsg ~= "") and (title .. ": " .. contentMsg) or (title ~= "" and title or contentMsg)
+			notify(combined, text.Kind or kind, text.Duration or duration)
+			return
+		end
+		notify(text, kind, duration)
 	end
 
 	function controller:SetFooterText(newText)
@@ -1883,6 +2069,30 @@ function YonohubGui.new(options)
 		currentExpandedHeight = h
 		manualResizeActive = false
 		enforceDeviceBounds()
+	end
+
+	-- === EVENT LISTENER ===
+	local function addListener(name, cb)
+		if type(cb) ~= "function" then return function() end end
+		table.insert(listeners[name], cb)
+		return function()
+			local idx = table.find(listeners[name], cb)
+			if idx then
+				table.remove(listeners[name], idx)
+			end
+		end
+	end
+
+	function controller:OnThemeChanged(cb)
+		return addListener("ThemeChanged", cb)
+	end
+
+	function controller:OnVisibleChanged(cb)
+		return addListener("VisibleChanged", cb)
+	end
+
+	function controller:OnMinimize(cb)
+		return addListener("Minimized", cb)
 	end
 
 	function controller:SetTheme(themeNameOrTable, shouldSave)
@@ -2009,6 +2219,11 @@ function YonohubGui.new(options)
 					rStroke.Color = lightenColor(themeData.Stroke, 0.2)
 				end
 			end
+			for _, line in ipairs(extraDividerLines) do
+				if line and line.Parent then
+					line.BackgroundColor3 = themeData.Stroke
+				end
+			end
 			for _, uStroke in ipairs(settingUtilityStrokes) do
 				uStroke.Color = lightenColor(themeData.Stroke, 0.25)
 			end
@@ -2028,6 +2243,7 @@ function YonohubGui.new(options)
 		if shouldSave ~= false then
 			saveSettingsNow()
 		end
+		fireEvent("ThemeChanged", currentThemeName, themeData)
 		return true
 	end
 
@@ -2042,6 +2258,15 @@ function YonohubGui.new(options)
 		return nextName
 	end
 
+	local baseTransp = setmetatable({}, { __mode = "k" })
+	local function applyTransp(inst, p)
+		if not inst or not inst.Parent then return end
+		if baseTransp[inst] == nil then
+			baseTransp[inst] = inst.BackgroundTransparency
+		end
+		inst.BackgroundTransparency = math.max(p, baseTransp[inst])
+	end
+
 	function controller:SetTransparency(percent, shouldSave)
 		local pct = math.clamp(tonumber(percent) or 0, 0, 90)
 		currentTransparencyPercent = pct
@@ -2049,49 +2274,27 @@ function YonohubGui.new(options)
 		opacityFill.Size = UDim2.fromScale(p / 0.9, 1)
 		opacityLabel.Text = ("Transparency: %d%%"):format(math.floor(pct + 0.5))
 
-		frame.BackgroundTransparency = p
-		headerBar.BackgroundTransparency = p
-		headerFix.BackgroundTransparency = p
-		themeCard.BackgroundTransparency = math.max(p, themeCard.BackgroundTransparency)
-		opacityCard.BackgroundTransparency = math.max(p, opacityCard.BackgroundTransparency)
-		miscCard.BackgroundTransparency = math.max(p, miscCard.BackgroundTransparency)
-		extraSettingCard.BackgroundTransparency = math.max(p, extraSettingCard.BackgroundTransparency)
-		statsSettingCard.BackgroundTransparency = math.max(p, statsSettingCard.BackgroundTransparency)
-		resetAllCard.BackgroundTransparency = math.max(p, resetAllCard.BackgroundTransparency)
-		liveStatsBar.BackgroundTransparency = math.max(p, liveStatsBar.BackgroundTransparency)
-		if profileCard then
-			profileCard.BackgroundTransparency = math.max(p, profileCard.BackgroundTransparency)
+		local singles = {
+			frame, headerBar, headerFix, themeCard, opacityCard, miscCard,
+			extraSettingCard, statsSettingCard, resetAllCard, liveStatsBar, profileCard,
+		}
+		for _, inst in ipairs(singles) do
+			applyTransp(inst, p)
 		end
-		for _, tRow in ipairs(extraToggleRows) do
-			tRow.BackgroundTransparency = math.max(p, tRow.BackgroundTransparency)
-		end
-		for _, aRow in ipairs(extraActionRows) do
-			aRow.BackgroundTransparency = math.max(p, aRow.BackgroundTransparency)
-		end
-		for _, lRow in ipairs(extraLabels) do
-			lRow.BackgroundTransparency = math.max(p, lRow.BackgroundTransparency)
-		end
-		for _, sec in ipairs(extraSections) do
-			sec.BackgroundTransparency = math.max(p, sec.BackgroundTransparency)
-		end
-		for _, dd in ipairs(extraDropdowns) do
-			dd.BackgroundTransparency = math.max(p, dd.BackgroundTransparency)
-		end
-		for _, mdd in ipairs(extraMultiDropdowns) do
-			mdd.BackgroundTransparency = math.max(p, mdd.BackgroundTransparency)
-		end
-		for _, kb in ipairs(extraKeybinds) do
-			kb.BackgroundTransparency = math.max(p, kb.BackgroundTransparency)
-		end
-		for _, cp in ipairs(extraColorPickers) do
-			cp.BackgroundTransparency = math.max(p, cp.BackgroundTransparency)
+
+		local groups = {
+			extraToggleRows, extraActionRows, extraLabels, extraSections, extraDropdowns,
+			extraMultiDropdowns, extraKeybinds, extraColorPickers, sliderRows, extraBadgeRows,
+		}
+		for _, group in ipairs(groups) do
+			for _, inst in ipairs(group) do
+				applyTransp(inst, p)
+			end
 		end
 		for _, pb in ipairs(extraProgressBars) do
-			if pb.row then pb.row.BackgroundTransparency = math.max(p, pb.row.BackgroundTransparency) end
+			applyTransp(pb.row, p)
 		end
-		for _, br in ipairs(extraBadgeRows) do
-			br.BackgroundTransparency = math.max(p, br.BackgroundTransparency)
-		end
+
 		for idx, sh in ipairs(shadows) do
 			sh.BackgroundTransparency = math.clamp(0.3 + (idx - 1) * 0.16 + p * 0.5, 0, 1)
 		end
@@ -2117,29 +2320,30 @@ function YonohubGui.new(options)
 	end
 
 	function controller:SetValue(id, value, fireCallback)
+		local fire = fireCallback == true
 		if extraToggleSetters[id] then
-			return extraToggleSetters[id](value == true, fireCallback == true)
+			extraToggleSetters[id](value == true, fire)
+			return true
 		end
 		if extraSliderSetters[id] then
-			return extraSliderSetters[id](value, fireCallback == true)
+			extraSliderSetters[id](value, fire)
+			return true
 		end
 		if extraInputSetters[id] then
-			return extraInputSetters[id](value, fireCallback == true)
-		end
-		if extraDropdownValues[id] ~= nil then
-			extraDropdownValues[id] = value
+			extraInputSetters[id](value, fire)
 			return true
 		end
-		if extraMultiDropdownValues[id] ~= nil and type(value) == "table" then
-			extraMultiDropdownValues[id] = value
-			return true
+		if extraDropdownSetters[id] then
+			return extraDropdownSetters[id](value, fire)
 		end
-		if extraKeybindValues[id] ~= nil then
-			extraKeybindValues[id] = value
-			return true
+		if extraMultiDropdownSetters[id] then
+			return extraMultiDropdownSetters[id](value, fire)
+		end
+		if extraKeybindSetters[id] then
+			return extraKeybindSetters[id](value, fire)
 		end
 		if extraColorSetters[id] then
-			return extraColorSetters[id](value, fireCallback == true)
+			return extraColorSetters[id](value, fire)
 		end
 		return false
 	end
@@ -2173,6 +2377,57 @@ function YonohubGui.new(options)
 			return true
 		end
 		return false
+	end
+
+	function controller:SetLabel(id, newText)
+		local txt = tostring(newText)
+		if sliderLabelSetters[id] then
+			sliderLabelSetters[id](txt)
+			return true
+		end
+		if extraLabelSetters[id] then
+			extraLabelSetters[id](txt)
+			return true
+		end
+		local reg = itemRegistryById[id]
+		if reg and reg.frame then
+			for _, child in ipairs(reg.frame:GetChildren()) do
+				if child:IsA("TextLabel") then
+					child.Text = txt
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	function controller:GetItem(id)
+		local reg = itemRegistryById[id]
+		return reg and reg.frame or nil
+	end
+
+	function controller:SetEnabled(id, enabled)
+		local reg = itemRegistryById[id]
+		if not reg or not reg.frame or not reg.frame.Parent then return false end
+		local overlay = reg.frame:FindFirstChild("DisabledOverlay")
+		if enabled == false then
+			if not overlay then
+				overlay = Instance.new("TextButton")
+				overlay.Name = "DisabledOverlay"
+				overlay.Size = UDim2.fromScale(1, 1)
+				overlay.BackgroundColor3 = Color3.new(0, 0, 0)
+				overlay.BackgroundTransparency = 0.55
+				overlay.BorderSizePixel = 0
+				overlay.Text = ""
+				overlay.AutoButtonColor = false
+				overlay.ZIndex = 40
+				overlay.Parent = reg.frame
+				addCorner(overlay, 9)
+			end
+		elseif overlay then
+			overlay:Destroy()
+		end
+		return true
 	end
 
 	function controller:SetToggleValue(id, newState, fireCallback)
@@ -2260,6 +2515,7 @@ function YonohubGui.new(options)
 			reg.frame:Destroy()
 		end
 		itemRegistryById[id] = nil
+		usedIds[id] = nil
 		repositionMainItems()
 		return true
 	end
@@ -2268,6 +2524,9 @@ function YonohubGui.new(options)
 		for _, item in ipairs(mainPageItems) do
 			if item.frame and item.frame.Parent then
 				item.frame:Destroy()
+			end
+			if item.id then
+				usedIds[item.id] = nil
 			end
 		end
 		table.clear(mainPageItems)
@@ -2307,10 +2566,159 @@ function YonohubGui.new(options)
 		notify("Semua komponen direset ke default")
 	end
 
+	-- === CONFIG SYSTEM ===
+	local function getMemConfigs()
+		env._YonohubGuiConfigs = env._YonohubGuiConfigs or {}
+		env._YonohubGuiConfigs[saveKey] = env._YonohubGuiConfigs[saveKey] or {}
+		return env._YonohubGuiConfigs[saveKey]
+	end
+
+	local function configFilePath(name)
+		return configDir .. "/" .. tostring(saveKey) .. "_" .. name .. ".json"
+	end
+
+	function controller:SaveConfig(name)
+		local cfgName = sanitizeConfigName(name)
+		if cfgName == "" then return false end
+		local okEncode, encoded = pcall(function()
+			return HttpService:JSONEncode({
+				Theme = currentThemeName,
+				Transparency = currentTransparencyPercent,
+				Values = snapshotSerializable(),
+			})
+		end)
+		if not okEncode then return false end
+		ensureConfigDir(configDir)
+		if type(writefile) == "function" then
+			pcall(writefile, configFilePath(cfgName), encoded)
+		end
+		getMemConfigs()[cfgName] = encoded
+		notify("Config disimpan: " .. cfgName, "success")
+		return true
+	end
+
+	function controller:LoadConfig(name, fireCallback)
+		local cfgName = sanitizeConfigName(name)
+		if cfgName == "" then return false end
+		local raw = nil
+		if type(isfile) == "function" and type(readfile) == "function" then
+			local okExists, exists = pcall(isfile, configFilePath(cfgName))
+			if okExists and exists then
+				local okRead, data = pcall(readfile, configFilePath(cfgName))
+				if okRead and type(data) == "string" then
+					raw = data
+				end
+			end
+		end
+		raw = raw or getMemConfigs()[cfgName]
+		if type(raw) ~= "string" or raw == "" then
+			notify("Config tidak ditemukan: " .. cfgName, "error")
+			return false
+		end
+		local okDecode, decoded = pcall(function()
+			return HttpService:JSONDecode(raw)
+		end)
+		if not okDecode or type(decoded) ~= "table" then
+			notify("Config rusak: " .. cfgName, "error")
+			return false
+		end
+
+		local shouldFire = fireCallback ~= false
+		if type(decoded.Theme) == "string" and ColorThemes[decoded.Theme] then
+			self:SetTheme(decoded.Theme, true)
+		end
+		if type(decoded.Transparency) == "number" then
+			self:SetTransparency(decoded.Transparency, true)
+		end
+		if type(decoded.Values) == "table" then
+			for id, v in pairs(decoded.Values) do
+				if extraKeybindValues[id] ~= nil then
+					v = nameToKey(v)
+				elseif extraColorValues[id] ~= nil then
+					v = tableToColor(v)
+				end
+				if v ~= nil then
+					self:SetValue(id, v, shouldFire)
+				end
+			end
+		end
+		notify("Config dimuat: " .. cfgName, "success")
+		return true
+	end
+
+	function controller:ListConfigs()
+		local seen = {}
+		local names = {}
+		local function add(n)
+			if n and not seen[n] then
+				seen[n] = true
+				table.insert(names, n)
+			end
+		end
+		if type(listfiles) == "function" then
+			local ok, files = pcall(listfiles, configDir)
+			if ok and type(files) == "table" then
+				local prefix = tostring(saveKey) .. "_"
+				for _, path in ipairs(files) do
+					local base = string.match(tostring(path), "([^/\\]+)$")
+					if base and string.sub(base, 1, #prefix) == prefix and string.sub(base, -5) == ".json" then
+						add(string.sub(base, #prefix + 1, -6))
+					end
+				end
+			end
+		end
+		for n in pairs(getMemConfigs()) do
+			add(n)
+		end
+		table.sort(names)
+		return names
+	end
+
+	function controller:DeleteConfig(name)
+		local cfgName = sanitizeConfigName(name)
+		if cfgName == "" then return false end
+		local removed = false
+		if type(isfile) == "function" and type(delfile) == "function" then
+			local okExists, exists = pcall(isfile, configFilePath(cfgName))
+			if okExists and exists then
+				removed = pcall(delfile, configFilePath(cfgName)) or removed
+			end
+		end
+		local mem = getMemConfigs()
+		if mem[cfgName] ~= nil then
+			mem[cfgName] = nil
+			removed = true
+		end
+		if removed then
+			notify("Config dihapus: " .. cfgName, "warn")
+		end
+		return removed
+	end
+
+	function controller:LoadConfiguration()
+		local loaded = loadSavedSettings(saveKey)
+		if type(loaded) == "table" then
+			if type(loaded.Theme) == "string" and ColorThemes[loaded.Theme] then
+				self:SetTheme(loaded.Theme, false)
+			end
+			if type(loaded.Transparency) == "number" then
+				self:SetTransparency(loaded.Transparency, false)
+			end
+			if type(loaded.Values) == "table" then
+				self:SetValues(loaded.Values, false)
+			end
+		end
+		return loaded
+	end
+
+	function controller:SetVisibility(visibility)
+		self:SetVisible(visibility == true)
+	end
+
 	-- === KOMPONEN UI ===
 	function controller:AddSection(secOpts)
 		secOpts = secOpts or {}
-		local id = secOpts.Id or ("Section_" .. tostring(os.clock()))
+		local id = uniqueId(secOpts.Id or ("Section_" .. tostring(os.clock())))
 		local title = tostring(secOpts.Title or secOpts.Label or "Section")
 		local targetParent = secOpts.Tab == "Setting" and settingPage or mainPage
 		local rowHeight = 22
@@ -2345,12 +2753,19 @@ function YonohubGui.new(options)
 			repositionMainItems()
 		end
 
-		return secFrame
+		return {
+			Id = id,
+			Frame = secFrame,
+			Set = function(_, newSection)
+				secLabel.Text = string.upper(tostring(newSection or ""))
+			end,
+		}
 	end
 
 	function controller:AddDivider(divOpts)
 		divOpts = divOpts or {}
-		local id = divOpts.Id or ("Divider_" .. tostring(os.clock()))
+		local id = uniqueId(divOpts.Id or ("Divider_" .. tostring(os.clock())))
+		local targetParent = divOpts.Tab == "Setting" and settingPage or mainPage
 		local rowHeight = 8
 
 		local dRow = Instance.new("Frame")
@@ -2359,7 +2774,7 @@ function YonohubGui.new(options)
 		dRow.BackgroundTransparency = 1
 		dRow.BorderSizePixel = 0
 		dRow.ZIndex = 4
-		dRow.Parent = mainPage
+		dRow.Parent = targetParent
 
 		local line = Instance.new("Frame")
 		line.Size = UDim2.new(1, -8, 0, 1)
@@ -2369,16 +2784,27 @@ function YonohubGui.new(options)
 		line.BorderSizePixel = 0
 		line.ZIndex = 5
 		line.Parent = dRow
-		table.insert(rowStrokesList, line)
+		table.insert(extraDividerLines, line)
 
-		registerMainItem(dRow, rowHeight, id)
-		repositionMainItems()
-		return dRow
+		if targetParent == mainPage then
+			registerMainItem(dRow, rowHeight, id)
+			repositionMainItems()
+		end
+		return {
+			Id = id,
+			Frame = dRow,
+			Set = function(_, visible)
+				dRow.Visible = visible ~= false
+				if targetParent == mainPage then
+					repositionMainItems()
+				end
+			end,
+		}
 	end
 
 	function controller:AddToggle(toggleOpts)
 		toggleOpts = toggleOpts or {}
-		local id = toggleOpts.Id or ("Toggle_" .. tostring(os.clock()))
+		local id = uniqueId(toggleOpts.Id or ("Toggle_" .. tostring(os.clock())))
 		local text = toggleOpts.Label or "Feature"
 		local onText = toggleOpts.OnText or "ON"
 		local offText = toggleOpts.OffText or "OFF"
@@ -2386,6 +2812,16 @@ function YonohubGui.new(options)
 		local currentToggleState = defaultToggleState
 		local onChanged = toggleOpts.OnChange
 		local targetParent = toggleOpts.Tab == "Setting" and settingPage or mainPage
+
+		local loadedFromSave = false
+		if toggleOpts.Persist == true then
+			markPersist(id)
+			local sv = savedValues[id]
+			if type(sv) == "boolean" then
+				currentToggleState = sv
+				loadedFromSave = sv ~= defaultToggleState
+			end
+		end
 
 		local rowHeight = 42
 
@@ -2457,6 +2893,7 @@ function YonohubGui.new(options)
 		local function setToggleStateInternal(nextState, shouldNotify, shouldFire)
 			currentToggleState = nextState == true
 			paintToggle()
+			touch(id)
 			if shouldNotify then
 				notify(text .. (currentToggleState and (" " .. onText) or (" " .. offText)))
 			end
@@ -2481,12 +2918,21 @@ function YonohubGui.new(options)
 			setToggleStateInternal(defaultToggleState, false, shouldFire)
 		end)
 
+		if loadedFromSave and type(onChanged) == "function" then
+			task.defer(safeCall, onChanged, currentToggleState)
+		end
+
 		if targetParent == mainPage then
 			registerMainItem(tRow, rowHeight, id)
 			repositionMainItems()
 		end
 
-		return id
+		return {
+			Id = id,
+			Set = function(_, newVal)
+				setToggleStateInternal(newVal == true, false, true)
+			end,
+		}
 	end
 
 	function controller:GetToggleValue(id)
@@ -2495,7 +2941,7 @@ function YonohubGui.new(options)
 
 	function controller:AddButton(btnOpts)
 		btnOpts = btnOpts or {}
-		local id = btnOpts.Id or ("Button_" .. tostring(os.clock()))
+		local id = uniqueId(btnOpts.Id or ("Button_" .. tostring(os.clock())))
 		local text = btnOpts.Label or "Action"
 		local btnText = btnOpts.ButtonText or "Run"
 		local onClick = btnOpts.OnClick
@@ -2566,12 +3012,23 @@ function YonohubGui.new(options)
 			repositionMainItems()
 		end
 
-		return id
+		return {
+			Id = id,
+			Set = function(_, newText)
+				if type(newText) == "table" then
+					if newText.Label then aLabel.Text = tostring(newText.Label) end
+					if newText.Name then aLabel.Text = tostring(newText.Name) end
+					if newText.ButtonText then aBtn.Text = tostring(newText.ButtonText) end
+				else
+					aLabel.Text = tostring(newText or "")
+				end
+			end,
+		}
 	end
 
 	function controller:AddOnceButton(onceOpts)
 		onceOpts = onceOpts or {}
-		local id = onceOpts.Id or ("Once_" .. tostring(os.clock()))
+		local id = uniqueId(onceOpts.Id or ("Once_" .. tostring(os.clock())))
 		local text = onceOpts.Label or "Run Once"
 		local btnText = onceOpts.ButtonText or "Once"
 		local doneText = onceOpts.DoneText or "Done"
@@ -2675,7 +3132,7 @@ function YonohubGui.new(options)
 
 	function controller:AddInput(inputOpts)
 		inputOpts = inputOpts or {}
-		local id = inputOpts.Id or ("Input_" .. tostring(os.clock()))
+		local id = uniqueId(inputOpts.Id or ("Input_" .. tostring(os.clock())))
 		local labelStr = inputOpts.Label or "Input"
 		local defaultText = tostring(inputOpts.Default or "")
 		local placeholder = tostring(inputOpts.Placeholder or "Ketik nilai...")
@@ -2685,6 +3142,15 @@ function YonohubGui.new(options)
 		local targetParent = inputOpts.Tab == "Setting" and settingPage or mainPage
 
 		local currentText = defaultText
+		local loadedFromSave = false
+		if inputOpts.Persist == true then
+			markPersist(id)
+			local sv = savedValues[id]
+			if type(sv) == "string" then
+				currentText = sv
+				loadedFromSave = sv ~= defaultText
+			end
+		end
 		extraInputValues[id] = currentText
 		local rowHeight = 38
 
@@ -2741,6 +3207,7 @@ function YonohubGui.new(options)
 			if iBox.Text ~= currentText then
 				iBox.Text = currentText
 			end
+			touch(id)
 			if shouldFire and type(onChanged) == "function" then
 				task.spawn(safeCall, onChanged, currentText)
 			end
@@ -2762,12 +3229,21 @@ function YonohubGui.new(options)
 			setInputInternal(defaultText, shouldFire)
 		end)
 
+		if loadedFromSave and type(onChanged) == "function" then
+			task.defer(safeCall, onChanged, currentText)
+		end
+
 		if targetParent == mainPage then
 			registerMainItem(iRow, rowHeight, id)
 			repositionMainItems()
 		end
 
-		return id
+		return {
+			Id = id,
+			Set = function(_, newText)
+				setInputInternal(newText, true)
+			end,
+		}
 	end
 
 	function controller:GetInputValue(id)
@@ -2776,7 +3252,7 @@ function YonohubGui.new(options)
 
 	function controller:AddDropdown(dropOpts)
 		dropOpts = dropOpts or {}
-		local id = dropOpts.Id or ("Dropdown_" .. tostring(os.clock()))
+		local id = uniqueId(dropOpts.Id or ("Dropdown_" .. tostring(os.clock())))
 		local labelStr = dropOpts.Label or "Select"
 		local initialOptions = type(dropOpts.Options) == "table" and dropOpts.Options or { "Option 1", "Option 2" }
 		local optionsList = {}
@@ -2784,12 +3260,20 @@ function YonohubGui.new(options)
 			table.insert(optionsList, v)
 		end
 		local defaultVal = dropOpts.Default or optionsList[1] or "None"
-		local selectedVal = defaultVal
+		local startVal = defaultVal
 		local searchable = dropOpts.Searchable ~= false
 		local onChanged = dropOpts.OnChange
 		local targetParent = dropOpts.Tab == "Setting" and settingPage or mainPage
 
-		extraDropdownValues[id] = selectedVal
+		if dropOpts.Persist == true then
+			markPersist(id)
+			local sv = savedValues[id]
+			if sv ~= nil and table.find(optionsList, sv) then
+				startVal = sv
+			end
+		end
+
+		extraDropdownValues[id] = startVal
 		local closedHeight = 40
 		local searchHeight = searchable and 24 or 0
 		local optionBtnHeight = 22
@@ -2826,7 +3310,7 @@ function YonohubGui.new(options)
 		dBtn.Size = UDim2.new(0.52, -6, 0, 24)
 		dBtn.Position = UDim2.new(0.48, 0, 0, 8)
 		dBtn.BackgroundColor3 = currentHeaderBgColor or DefaultTheme.HeaderBg
-		dBtn.Text = tostring(selectedVal) .. " ▾"
+		dBtn.Text = tostring(startVal) .. " ▾"
 		dBtn.TextColor3 = DefaultTheme.TextMain
 		dBtn.Font = Enum.Font.GothamBold
 		dBtn.TextSize = 10
@@ -2926,6 +3410,7 @@ function YonohubGui.new(options)
 				searchBox.Text = ""
 			end
 			applyDropdownOpenState()
+			touch(id)
 			if shouldNotify ~= false then
 				notify(labelStr .. ": " .. tostring(optVal))
 			end
@@ -2936,6 +3421,11 @@ function YonohubGui.new(options)
 
 		local function rebuildDropdownOptions(newOpts, preferredVal, shouldFire)
 			if type(newOpts) ~= "table" then return end
+			local copy = {}
+			for _, v in ipairs(newOpts) do
+				table.insert(copy, v)
+			end
+
 			for _, item in ipairs(optionEntries) do
 				if item.button and item.button.Parent then
 					item.button:Destroy()
@@ -2943,7 +3433,7 @@ function YonohubGui.new(options)
 			end
 			table.clear(optionEntries)
 			table.clear(optionsList)
-			for _, v in ipairs(newOpts) do
+			for _, v in ipairs(copy) do
 				table.insert(optionsList, v)
 			end
 
@@ -2979,14 +3469,7 @@ function YonohubGui.new(options)
 				end)
 			end
 
-			local existsPreferred = false
-			for _, v in ipairs(optionsList) do
-				if v == preferredVal then
-					existsPreferred = true
-					break
-				end
-			end
-
+			local existsPreferred = table.find(optionsList, preferredVal) ~= nil
 			local nextSelected = existsPreferred and preferredVal or (optionsList[1] or "None")
 			extraDropdownValues[id] = nextSelected
 			applyDropdownOpenState()
@@ -3000,6 +3483,14 @@ function YonohubGui.new(options)
 			rebuildDropdownOptions(newOpts, newDefault, shouldFire)
 		end
 
+		extraDropdownSetters[id] = function(val, shouldFire)
+			if table.find(optionsList, val) == nil then
+				return false
+			end
+			selectOption(val, false, shouldFire == true)
+			return true
+		end
+
 		if searchBox then
 			searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 				filterQuery = searchBox.Text
@@ -3009,7 +3500,7 @@ function YonohubGui.new(options)
 			end)
 		end
 
-		rebuildDropdownOptions(optionsList, defaultVal, false)
+		rebuildDropdownOptions(optionsList, startVal, false)
 
 		dBtn.MouseButton1Click:Connect(function()
 			isOpen = not isOpen
@@ -3025,27 +3516,42 @@ function YonohubGui.new(options)
 			selectOption(defaultVal, false, shouldFire)
 		end)
 
+		if startVal ~= defaultVal and type(onChanged) == "function" then
+			task.defer(safeCall, onChanged, extraDropdownValues[id])
+		end
+
 		if targetParent == mainPage then
 			registerMainItem(dContainer, closedHeight, id)
 			repositionMainItems()
 		end
 
-		return id
+		return {
+			Id = id,
+			Set = function(_, newOption)
+				local chosen = type(newOption) == "table" and newOption[1] or newOption
+				selectOption(chosen, false, true)
+			end,
+			Refresh = function(_, newOptions, newDefault)
+				rebuildDropdownOptions(newOptions, newDefault, false)
+			end,
+		}
 	end
 
 	function controller:GetDropdownValue(id)
 		return extraDropdownValues[id]
 	end
 
-	function controller:SetDropdownValue(id, val)
-		if extraDropdownValues[id] ~= nil then
-			extraDropdownValues[id] = val
+	function controller:SetDropdownValue(id, val, fireCallback)
+		local setter = extraDropdownSetters[id]
+		if type(setter) == "function" then
+			return setter(val, fireCallback == true)
 		end
+		return false
 	end
 
 	function controller:AddMultiDropdown(multiOpts)
 		multiOpts = multiOpts or {}
-		local id = multiOpts.Id or ("MultiDropdown_" .. tostring(os.clock()))
+		local id = uniqueId(multiOpts.Id or ("MultiDropdown_" .. tostring(os.clock())))
 		local labelStr = multiOpts.Label or "Multi Select"
 		local initialOptions = type(multiOpts.Options) == "table" and multiOpts.Options or { "Opt A", "Opt B", "Opt C" }
 		local optionsList = {}
@@ -3063,9 +3569,21 @@ function YonohubGui.new(options)
 			end
 		end
 
+		local startList = multiOpts.Default
+		local loadedFromSave = false
+		if multiOpts.Persist == true then
+			markPersist(id)
+			if type(savedValues[id]) == "table" then
+				startList = savedValues[id]
+				loadedFromSave = true
+			end
+		end
+
 		local selectedMap = {}
-		for k, v in pairs(defaultMap) do
-			selectedMap[k] = v
+		if type(startList) == "table" then
+			for _, item in ipairs(startList) do
+				selectedMap[item] = true
+			end
 		end
 
 		local function getSelectedArray()
@@ -3236,6 +3754,11 @@ function YonohubGui.new(options)
 
 		local function rebuildMultiOptions(newOpts, newDefaultList, shouldFire)
 			if type(newOpts) ~= "table" then return end
+			local copy = {}
+			for _, v in ipairs(newOpts) do
+				table.insert(copy, v)
+			end
+
 			for _, oItem in pairs(itemButtons) do
 				if oItem and oItem.Parent then
 					oItem:Destroy()
@@ -3243,7 +3766,7 @@ function YonohubGui.new(options)
 			end
 			table.clear(itemButtons)
 			table.clear(optionsList)
-			for _, v in ipairs(newOpts) do
+			for _, v in ipairs(copy) do
 				table.insert(optionsList, v)
 			end
 
@@ -3294,6 +3817,7 @@ function YonohubGui.new(options)
 					selectedMap[optVal] = not selectedMap[optVal]
 					local arr = getSelectedArray()
 					refreshMultiVisual()
+					touch(id)
 					if type(onChanged) == "function" then
 						task.spawn(safeCall, onChanged, arr)
 					end
@@ -3310,6 +3834,20 @@ function YonohubGui.new(options)
 			rebuildMultiOptions(newOpts, newDefaultList, shouldFire)
 		end
 
+		extraMultiDropdownSetters[id] = function(list, shouldFire)
+			if type(list) ~= "table" then return false end
+			table.clear(selectedMap)
+			for _, v in ipairs(list) do
+				selectedMap[v] = true
+			end
+			refreshMultiVisual()
+			touch(id)
+			if shouldFire and type(onChanged) == "function" then
+				task.spawn(safeCall, onChanged, getSelectedArray())
+			end
+			return true
+		end
+
 		if searchBox then
 			searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 				filterQuery = searchBox.Text
@@ -3319,7 +3857,7 @@ function YonohubGui.new(options)
 			end)
 		end
 
-		rebuildMultiOptions(optionsList, multiOpts.Default, false)
+		rebuildMultiOptions(initialOptions, startList, false)
 
 		mdBtn.MouseButton1Click:Connect(function()
 			isOpen = not isOpen
@@ -3341,35 +3879,62 @@ function YonohubGui.new(options)
 			filterQuery = ""
 			if searchBox then searchBox.Text = "" end
 			rebuildMultiOptions(initialOptions, resetDefaults, shouldFire)
+			touch(id)
 		end)
+
+		if loadedFromSave and type(onChanged) == "function" then
+			task.defer(safeCall, onChanged, getSelectedArray())
+		end
 
 		if targetParent == mainPage then
 			registerMainItem(mdContainer, closedHeight, id)
 			repositionMainItems()
 		end
 
-		return id
+		return {
+			Id = id,
+			Set = function(_, listVal)
+				if type(listVal) == "table" then
+					extraMultiDropdownSetters[id](listVal, true)
+				end
+			end,
+			Refresh = function(_, newOptions, newDefaultList)
+				rebuildMultiOptions(newOptions, newDefaultList, false)
+			end,
+		}
 	end
 
 	function controller:GetMultiDropdownValue(id)
 		return extraMultiDropdownValues[id]
 	end
 
-	function controller:SetMultiDropdownValue(id, listVal)
-		if extraMultiDropdownValues[id] ~= nil and type(listVal) == "table" then
-			extraMultiDropdownValues[id] = listVal
+	function controller:SetMultiDropdownValue(id, listVal, fireCallback)
+		local setter = extraMultiDropdownSetters[id]
+		if type(setter) == "function" then
+			return setter(listVal, fireCallback == true)
 		end
+		return false
 	end
 
 	function controller:AddKeybind(kbOpts)
 		kbOpts = kbOpts or {}
-		local id = kbOpts.Id or ("Keybind_" .. tostring(os.clock()))
+		local id = uniqueId(kbOpts.Id or ("Keybind_" .. tostring(os.clock())))
 		local labelStr = kbOpts.Label or "Keybind"
 		local defaultKey = kbOpts.Default or Enum.KeyCode.F
 		local currentKey = defaultKey
 		local onChanged = kbOpts.OnChange
 		local onPress = kbOpts.OnPress
 		local targetParent = kbOpts.Tab == "Setting" and settingPage or mainPage
+
+		local loadedFromSave = false
+		if kbOpts.Persist == true then
+			markPersist(id)
+			local sk = nameToKey(savedValues[id])
+			if sk then
+				currentKey = sk
+				loadedFromSave = sk ~= defaultKey
+			end
+		end
 
 		extraKeybindValues[id] = currentKey
 		local rowHeight = 38
@@ -3402,6 +3967,9 @@ function YonohubGui.new(options)
 
 		local function keyToText(k)
 			if typeof(k) == "EnumItem" then
+				if k == Enum.KeyCode.Unknown then
+					return "None"
+				end
 				return k.Name
 			end
 			return tostring(k or "None")
@@ -3439,15 +4007,23 @@ function YonohubGui.new(options)
 			kbBtn.BackgroundColor3 = currentAccentColor
 		end)
 
-		table.insert(extraKeybindResetters, function(shouldFire)
+		extraKeybindSetters[id] = function(k, shouldFire)
+			local key = nameToKey(k)
+			if not key then return false end
 			listening = false
-			currentKey = defaultKey
+			currentKey = key
 			extraKeybindValues[id] = currentKey
 			kbBtn.Text = keyToText(currentKey)
 			kbBtn.BackgroundColor3 = currentHeaderBgColor or DefaultTheme.HeaderBg
+			touch(id)
 			if shouldFire and type(onChanged) == "function" then
 				task.spawn(safeCall, onChanged, currentKey)
 			end
+			return true
+		end
+
+		table.insert(extraKeybindResetters, function(shouldFire)
+			extraKeybindSetters[id](defaultKey, shouldFire)
 		end)
 
 		track(UIS.InputBegan:Connect(function(input, processed)
@@ -3456,28 +4032,17 @@ function YonohubGui.new(options)
 				if input.UserInputType == Enum.UserInputType.Keyboard then
 					listening = false
 					if input.KeyCode == Enum.KeyCode.Escape or input.KeyCode == Enum.KeyCode.Backspace then
-						currentKey = Enum.KeyCode.Unknown
-						extraKeybindValues[id] = currentKey
-						kbBtn.Text = "None"
-						kbBtn.BackgroundColor3 = currentHeaderBgColor or DefaultTheme.HeaderBg
-						if type(onChanged) == "function" then
-							task.spawn(safeCall, onChanged, currentKey)
-						end
+						extraKeybindSetters[id](Enum.KeyCode.Unknown, true)
 					elseif input.KeyCode ~= Enum.KeyCode.Unknown then
-						currentKey = input.KeyCode
-						extraKeybindValues[id] = currentKey
-						kbBtn.Text = keyToText(currentKey)
-						kbBtn.BackgroundColor3 = currentHeaderBgColor or DefaultTheme.HeaderBg
+						extraKeybindSetters[id](input.KeyCode, true)
 						notify(labelStr .. " -> " .. keyToText(currentKey))
-						if type(onChanged) == "function" then
-							task.spawn(safeCall, onChanged, currentKey)
-						end
 					end
 				end
 				return
 			end
 
-			if not processed and input.UserInputType == Enum.UserInputType.Keyboard then
+			if processed or UIS:GetFocusedTextBox() then return end
+			if input.UserInputType == Enum.UserInputType.Keyboard then
 				if typeof(currentKey) == "EnumItem" and currentKey ~= Enum.KeyCode.Unknown and input.KeyCode == currentKey then
 					if type(onPress) == "function" then
 						task.spawn(safeCall, onPress, currentKey)
@@ -3486,56 +4051,77 @@ function YonohubGui.new(options)
 			end
 		end))
 
+		if loadedFromSave and type(onChanged) == "function" then
+			task.defer(safeCall, onChanged, currentKey)
+		end
+
 		if targetParent == mainPage then
 			registerMainItem(kbRow, rowHeight, id)
 			repositionMainItems()
 		end
 
-		return id
+		return {
+			Id = id,
+			Set = function(_, newKeybind)
+				extraKeybindSetters[id](newKeybind, true)
+			end,
+		}
 	end
 
 	function controller:GetKeybindValue(id)
 		return extraKeybindValues[id]
 	end
 
-	function controller:SetKeybindValue(id, keyCode)
-		if extraKeybindValues[id] ~= nil then
-			extraKeybindValues[id] = keyCode
+	function controller:SetKeybindValue(id, keyCode, fireCallback)
+		local setter = extraKeybindSetters[id]
+		if type(setter) == "function" then
+			return setter(keyCode, fireCallback == true)
 		end
+		return false
 	end
 
 	function controller:AddColorPicker(cpOpts)
 		cpOpts = cpOpts or {}
-		local id = cpOpts.Id or ("ColorPicker_" .. tostring(os.clock()))
+		local id = uniqueId(cpOpts.Id or ("ColorPicker_" .. tostring(os.clock())))
 		local labelStr = cpOpts.Label or "Color"
-		local palette = type(cpOpts.Palette) == "table" and cpOpts.Palette or PalettePresets
+		local palette = (type(cpOpts.Palette) == "table" and #cpOpts.Palette > 0) and cpOpts.Palette or PalettePresets
 		local defaultColor = typeof(cpOpts.Default) == "Color3" and cpOpts.Default or (palette[1] or DefaultTheme.Accent)
-		local currentColor = defaultColor
 		local onChanged = cpOpts.OnChange
+		local targetParent = cpOpts.Tab == "Setting" and settingPage or mainPage
 
-		extraColorValues[id] = currentColor
-		local rowHeight = 40
-		local indexCursor = 1
-		for idx, c in ipairs(palette) do
-			if c == defaultColor then
-				indexCursor = idx
-				break
+		local startColor = defaultColor
+		local loadedFromSave = false
+		if cpOpts.Persist == true then
+			markPersist(id)
+			local sc = tableToColor(savedValues[id])
+			if sc then
+				startColor = sc
+				loadedFromSave = true
 			end
 		end
 
+		local currentColor = startColor
+		local hue, sat, val = startColor:ToHSV()
+		extraColorValues[id] = currentColor
+
+		local closedHeight = 40
+		local openHeight = 124
+		local isOpen = false
+
 		local cpRow = Instance.new("Frame")
 		cpRow.Name = "ColorPicker_" .. id
-		cpRow.Size = UDim2.new(1, -6, 0, rowHeight)
+		cpRow.Size = UDim2.new(1, -6, 0, closedHeight)
 		cpRow.BackgroundColor3 = currentRowBgColor
 		cpRow.BorderSizePixel = 0
+		cpRow.ClipsDescendants = true
 		cpRow.ZIndex = 4
-		cpRow.Parent = mainPage
+		cpRow.Parent = targetParent
 		addCorner(cpRow, 9)
 		table.insert(rowStrokesList, addStroke(cpRow, lightenColor(currentStrokeColor or DefaultTheme.Stroke, 0.2), 1.2))
 		table.insert(extraColorPickers, cpRow)
 
 		local cpLabel = Instance.new("TextLabel")
-		cpLabel.Size = UDim2.new(1, -108, 1, 0)
+		cpLabel.Size = UDim2.new(1, -108, 0, closedHeight)
 		cpLabel.Position = UDim2.fromOffset(12, 0)
 		cpLabel.BackgroundTransparency = 1
 		cpLabel.Text = labelStr
@@ -3549,9 +4135,9 @@ function YonohubGui.new(options)
 
 		local swatchBtn = Instance.new("TextButton")
 		swatchBtn.Size = UDim2.fromOffset(82, 24)
-		swatchBtn.Position = UDim2.new(1, -92, 0.5, -12)
+		swatchBtn.Position = UDim2.new(1, -92, 0, 8)
 		swatchBtn.BackgroundColor3 = currentColor
-		swatchBtn.Text = "Cycle"
+		swatchBtn.Text = ""
 		swatchBtn.TextColor3 = DefaultTheme.TextMain
 		swatchBtn.Font = Enum.Font.GothamBold
 		swatchBtn.TextSize = 10
@@ -3560,7 +4146,7 @@ function YonohubGui.new(options)
 		swatchBtn.ZIndex = 6
 		swatchBtn.Parent = cpRow
 		addCorner(swatchBtn, 6)
-		addStroke(swatchBtn, lightenColor(currentColor, 0.35), 1.3)
+		local swatchStroke = addStroke(swatchBtn, lightenColor(currentColor, 0.35), 1.3)
 
 		attachButtonBounce(swatchBtn, {
 			ScaleMultiplier = 0.85,
@@ -3570,31 +4156,162 @@ function YonohubGui.new(options)
 			end,
 		})
 
-		local function setColorInternal(newColor, shouldFire)
-			if typeof(newColor) ~= "Color3" then return false end
-			currentColor = newColor
+		local commit
+
+		local function makeBar(y, onRatio)
+			local bar = Instance.new("Frame")
+			bar.Size = UDim2.new(1, -24, 0, 10)
+			bar.Position = UDim2.fromOffset(12, y)
+			bar.BackgroundColor3 = Color3.new(1, 1, 1)
+			bar.BorderSizePixel = 0
+			bar.ZIndex = 6
+			bar.Parent = cpRow
+			addCorner(bar, 5)
+
+			local grad = Instance.new("UIGradient")
+			grad.Parent = bar
+
+			local knob = Instance.new("Frame")
+			knob.Size = UDim2.fromOffset(6, 14)
+			knob.AnchorPoint = Vector2.new(0.5, 0.5)
+			knob.Position = UDim2.fromScale(0, 0.5)
+			knob.BackgroundColor3 = Color3.new(1, 1, 1)
+			knob.BorderSizePixel = 0
+			knob.ZIndex = 8
+			knob.Parent = bar
+			addCorner(knob, 3)
+			addStroke(knob, Color3.new(0, 0, 0), 1)
+
+			local dragging = nil
+			local function apply(xPos)
+				local r = math.clamp((xPos - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+				onRatio(r)
+			end
+
+			bar.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+					dragging = input
+					apply(input.Position.X)
+				end
+			end)
+			track(UIS.InputChanged:Connect(function(input)
+				if not dragging then return end
+				if input == dragging or (dragging.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) then
+					apply(input.Position.X)
+				end
+			end))
+			track(UIS.InputEnded:Connect(function(input)
+				if dragging == input then
+					dragging = nil
+				end
+			end))
+
+			return grad, knob
+		end
+
+		local hueGrad, hueKnob = makeBar(46, function(r)
+			hue = r
+			commit(true)
+		end)
+		local satGrad, satKnob = makeBar(64, function(r)
+			sat = r
+			commit(true)
+		end)
+		local valGrad, valKnob = makeBar(82, function(r)
+			val = r
+			commit(true)
+		end)
+
+		local hueKeys = {}
+		for i = 0, 6 do
+			table.insert(hueKeys, ColorSequenceKeypoint.new(i / 6, Color3.fromHSV(i / 6, 1, 1)))
+		end
+		hueGrad.Color = ColorSequence.new(hueKeys)
+
+		local presetHolder = Instance.new("Frame")
+		presetHolder.Size = UDim2.new(1, -24, 0, 16)
+		presetHolder.Position = UDim2.fromOffset(12, 102)
+		presetHolder.BackgroundTransparency = 1
+		presetHolder.ZIndex = 6
+		presetHolder.Parent = cpRow
+
+		local presetCount = #palette
+		for idx, c in ipairs(palette) do
+			local chip = Instance.new("TextButton")
+			chip.Size = UDim2.new(1 / presetCount, -4, 1, 0)
+			chip.Position = UDim2.new((idx - 1) / presetCount, 2, 0, 0)
+			chip.BackgroundColor3 = c
+			chip.Text = ""
+			chip.BorderSizePixel = 0
+			chip.AutoButtonColor = false
+			chip.ZIndex = 7
+			chip.Parent = presetHolder
+			addCorner(chip, 4)
+			chip.MouseButton1Click:Connect(function()
+				if extraColorSetters[id] then
+					extraColorSetters[id](c, true)
+				end
+			end)
+		end
+
+		commit = function(shouldFire, skipSave)
+			currentColor = Color3.fromHSV(hue, sat, val)
 			extraColorValues[id] = currentColor
 			swatchBtn.BackgroundColor3 = currentColor
+			swatchBtn.Text = "#" .. currentColor:ToHex()
+			local lum = 0.299 * currentColor.R + 0.587 * currentColor.G + 0.114 * currentColor.B
+			swatchBtn.TextColor3 = lum > 0.6 and Color3.new(0, 0, 0) or Color3.new(1, 1, 1)
+			swatchStroke.Color = lightenColor(currentColor, 0.35)
+			satGrad.Color = ColorSequence.new(Color3.fromHSV(hue, 0, val), Color3.fromHSV(hue, 1, val))
+			valGrad.Color = ColorSequence.new(Color3.fromHSV(hue, sat, 0), Color3.fromHSV(hue, sat, 1))
+			hueKnob.Position = UDim2.fromScale(hue, 0.5)
+			satKnob.Position = UDim2.fromScale(sat, 0.5)
+			valKnob.Position = UDim2.fromScale(val, 0.5)
+			if not skipSave then
+				touch(id)
+			end
 			if shouldFire and type(onChanged) == "function" then
 				task.spawn(safeCall, onChanged, currentColor)
 			end
+		end
+
+		local function setColorInternal(newColor, shouldFire)
+			if typeof(newColor) ~= "Color3" then return false end
+			hue, sat, val = newColor:ToHSV()
+			commit(shouldFire)
 			return true
 		end
 
 		extraColorSetters[id] = setColorInternal
 
 		swatchBtn.MouseButton1Click:Connect(function()
-			indexCursor = (indexCursor % #palette) + 1
-			setColorInternal(palette[indexCursor], true)
+			isOpen = not isOpen
+			cpRow.Size = UDim2.new(1, -6, 0, isOpen and openHeight or closedHeight)
+			if targetParent == mainPage then
+				repositionMainItems()
+			end
 		end)
 
 		table.insert(extraColorResetters, function(shouldFire)
 			setColorInternal(defaultColor, shouldFire)
 		end)
 
-		registerMainItem(cpRow, rowHeight, id)
-		repositionMainItems()
-		return id
+		commit(false, true)
+
+		if loadedFromSave and type(onChanged) == "function" then
+			task.defer(safeCall, onChanged, currentColor)
+		end
+
+		if targetParent == mainPage then
+			registerMainItem(cpRow, closedHeight, id)
+			repositionMainItems()
+		end
+		return {
+			Id = id,
+			Set = function(_, newColor)
+				setColorInternal(newColor, true)
+			end,
+		}
 	end
 
 	function controller:GetColorValue(id)
@@ -3603,8 +4320,9 @@ function YonohubGui.new(options)
 
 	function controller:AddProgressBar(pbOpts)
 		pbOpts = pbOpts or {}
-		local id = pbOpts.Id or ("Progress_" .. tostring(os.clock()))
+		local id = uniqueId(pbOpts.Id or ("Progress_" .. tostring(os.clock())))
 		local labelStr = pbOpts.Label or "Progress"
+		local targetParent = pbOpts.Tab == "Setting" and settingPage or mainPage
 		local maxVal = tonumber(pbOpts.Max) or 100
 		if maxVal <= 0 then maxVal = 100 end
 		local initialVal = math.clamp(tonumber(pbOpts.Value) or 0, 0, maxVal)
@@ -3616,7 +4334,7 @@ function YonohubGui.new(options)
 		pRow.BackgroundColor3 = currentRowBgColor
 		pRow.BorderSizePixel = 0
 		pRow.ZIndex = 4
-		pRow.Parent = mainPage
+		pRow.Parent = targetParent
 		addCorner(pRow, 8)
 		table.insert(rowStrokesList, addStroke(pRow, lightenColor(currentStrokeColor or DefaultTheme.Stroke, 0.2), 1.2))
 
@@ -3632,43 +4350,45 @@ function YonohubGui.new(options)
 		pLabel.ZIndex = 5
 		pLabel.Parent = pRow
 
-		local track = Instance.new("Frame")
-		track.Size = UDim2.new(1, -16, 0, 6)
-		track.Position = UDim2.fromOffset(8, 24)
-		track.BackgroundColor3 = currentStrokeColor or DefaultTheme.Stroke
-		track.BorderSizePixel = 0
-		track.ZIndex = 5
-		track.Parent = pRow
-		addCorner(track, 3)
+		local trackFrame = Instance.new("Frame")
+		trackFrame.Size = UDim2.new(1, -16, 0, 6)
+		trackFrame.Position = UDim2.fromOffset(8, 24)
+		trackFrame.BackgroundColor3 = currentStrokeColor or DefaultTheme.Stroke
+		trackFrame.BorderSizePixel = 0
+		trackFrame.ZIndex = 5
+		trackFrame.Parent = pRow
+		addCorner(trackFrame, 3)
 
 		local fill = Instance.new("Frame")
 		fill.Size = UDim2.fromScale(initialVal / maxVal, 1)
 		fill.BackgroundColor3 = currentAccentColor
 		fill.BorderSizePixel = 0
 		fill.ZIndex = 6
-		fill.Parent = track
+		fill.Parent = trackFrame
 		addCorner(fill, 3)
 
 		table.insert(extraProgressBars, { row = pRow, fill = fill })
 
-		extraProgressSetters[id] = function(val, newMax, labelOverride)
+		extraProgressSetters[id] = function(v0, newMax, labelOverride)
 			local m = tonumber(newMax) or maxVal
 			if m <= 0 then m = 100 end
 			maxVal = m
-			local v = math.clamp(tonumber(val) or 0, 0, maxVal)
+			local v = math.clamp(tonumber(v0) or 0, 0, maxVal)
 			local pct = math.floor((v / maxVal) * 100 + 0.5)
 			fill.Size = UDim2.fromScale(v / maxVal, 1)
 			pLabel.Text = labelOverride and tostring(labelOverride) or ("%s: %d%%"):format(labelStr, pct)
 		end
 
-		registerMainItem(pRow, rowHeight, id)
-		repositionMainItems()
+		if targetParent == mainPage then
+			registerMainItem(pRow, rowHeight, id)
+			repositionMainItems()
+		end
 		return id
 	end
 
 	function controller:AddLabel(labelOpts)
 		labelOpts = labelOpts or {}
-		local id = labelOpts.Id or ("Label_" .. tostring(os.clock()))
+		local id = uniqueId(labelOpts.Id or ("Label_" .. tostring(os.clock())))
 		local text = labelOpts.Text or "Info"
 		local targetParent = labelOpts.Tab == "Setting" and settingPage or mainPage
 
@@ -3699,8 +4419,15 @@ function YonohubGui.new(options)
 		lText.ZIndex = 5
 		lText.Parent = lRow
 
-		local function setLabelTextInternal(newText)
+		if typeof(labelOpts.Color) == "Color3" then
+			lText.TextColor3 = labelOpts.Color
+		end
+
+		local function setLabelTextInternal(newText, _, newColor)
 			lText.Text = tostring(newText)
+			if typeof(newColor) == "Color3" then
+				lText.TextColor3 = newColor
+			end
 		end
 
 		extraLabelSetters[id] = setLabelTextInternal
@@ -3712,17 +4439,21 @@ function YonohubGui.new(options)
 
 		return {
 			Id = id,
-			SetText = function(_, newText)
-				setLabelTextInternal(newText)
+			SetText = function(_, newText, icon, newColor)
+				setLabelTextInternal(newText, icon, newColor)
+			end,
+			Set = function(_, newText, icon, newColor)
+				setLabelTextInternal(newText, icon, newColor)
 			end,
 		}
 	end
 
 	function controller:AddParagraph(paraOpts)
 		paraOpts = paraOpts or {}
-		local id = paraOpts.Id or ("Paragraph_" .. tostring(os.clock()))
+		local id = uniqueId(paraOpts.Id or ("Paragraph_" .. tostring(os.clock())))
 		local title = tostring(paraOpts.Title or "Note")
 		local body = tostring(paraOpts.Text or "")
+		local targetParent = paraOpts.Tab == "Setting" and settingPage or mainPage
 		local rowHeight = tonumber(paraOpts.Height) or 48
 
 		local pRow = Instance.new("Frame")
@@ -3731,7 +4462,7 @@ function YonohubGui.new(options)
 		pRow.BackgroundColor3 = currentRowBgColor
 		pRow.BorderSizePixel = 0
 		pRow.ZIndex = 4
-		pRow.Parent = mainPage
+		pRow.Parent = targetParent
 		addCorner(pRow, 8)
 		table.insert(rowStrokesList, addStroke(pRow, lightenColor(currentStrokeColor or DefaultTheme.Stroke, 0.2), 1.2))
 		table.insert(extraLabels, pRow)
@@ -3763,8 +4494,18 @@ function YonohubGui.new(options)
 		pBody.ZIndex = 5
 		pBody.Parent = pRow
 
-		registerMainItem(pRow, rowHeight, id)
-		repositionMainItems()
+		if targetParent == mainPage then
+			registerMainItem(pRow, rowHeight, id)
+			repositionMainItems()
+		end
+
+		local function applyPara(newSettings)
+			if type(newSettings) == "table" then
+				if newSettings.Title then pTitle.Text = tostring(newSettings.Title) end
+				if newSettings.Content then pBody.Text = tostring(newSettings.Content) end
+				if newSettings.Text then pBody.Text = tostring(newSettings.Text) end
+			end
+		end
 
 		return {
 			Id = id,
@@ -3774,19 +4515,42 @@ function YonohubGui.new(options)
 					pTitle.Text = tostring(newTitle)
 				end
 			end,
+			Set = function(_, newSettings)
+				applyPara(newSettings)
+			end,
 		}
 	end
 
 	function controller:AddSlider(sliderOpts)
 		sliderOpts = sliderOpts or {}
-		local id = sliderOpts.Id or ("Slider_" .. tostring(os.clock()))
+		local id = uniqueId(sliderOpts.Id or ("Slider_" .. tostring(os.clock())))
 		local text = sliderOpts.Label or "Value"
 		local minVal = sliderOpts.Min or 0
 		local maxVal = sliderOpts.Max or 100
-		local defaultVal = math.clamp(sliderOpts.Default or minVal, minVal, maxVal)
-		local currentVal = defaultVal
+		local increment = tonumber(sliderOpts.Increment) or 1
+		if increment <= 0 then increment = 1 end
 		local suffix = sliderOpts.Suffix or ""
 		local onChange = sliderOpts.OnChange
+		local targetParent = sliderOpts.Tab == "Setting" and settingPage or mainPage
+
+		local function snap(v)
+			local n = tonumber(v) or minVal
+			local s = math.floor((n - minVal) / increment + 0.5) * increment + minVal
+			s = tonumber(string.format("%.6f", s)) or s
+			return math.clamp(s, minVal, maxVal)
+		end
+
+		local defaultVal = snap(sliderOpts.Default or minVal)
+		local currentVal = defaultVal
+		local loadedFromSave = false
+		if sliderOpts.Persist == true then
+			markPersist(id)
+			local sv = savedValues[id]
+			if type(sv) == "number" then
+				currentVal = snap(sv)
+				loadedFromSave = currentVal ~= defaultVal
+			end
+		end
 
 		sliderValues[id] = currentVal
 		local rowHeight = 36
@@ -3798,7 +4562,7 @@ function YonohubGui.new(options)
 		sRow.BackgroundColor3 = currentRowBgColor
 		sRow.BorderSizePixel = 0
 		sRow.ZIndex = 4
-		sRow.Parent = mainPage
+		sRow.Parent = targetParent
 		addCorner(sRow, 8)
 		table.insert(rowStrokesList, addStroke(sRow, lightenColor(currentStrokeColor or DefaultTheme.Stroke, 0.2), 1.2))
 		table.insert(sliderRows, sRow)
@@ -3834,27 +4598,33 @@ function YonohubGui.new(options)
 		addCorner(fillBar, 3)
 		table.insert(sliderFills, fillBar)
 
-		local function setSliderVal(val, shouldFire)
-			local clamped = math.clamp(math.floor((tonumber(val) or minVal) + 0.5), minVal, maxVal)
+		local function setSliderVal(v0, shouldFire)
+			local clamped = snap(v0)
 			local r = (maxVal > minVal) and ((clamped - minVal) / (maxVal - minVal)) or 0
 			fillBar.Size = UDim2.fromScale(r, 1)
 			sLabel.Text = text .. ": " .. tostring(clamped) .. suffix
 			currentVal = clamped
 			sliderValues[id] = clamped
+			touch(id)
 			if shouldFire ~= false and type(onChange) == "function" then
 				safeCall(onChange, clamped)
 			end
 		end
 
-		extraSliderSetters[id] = function(val, shouldFire)
-			setSliderVal(val, shouldFire)
+		extraSliderSetters[id] = function(v0, shouldFire)
+			setSliderVal(v0, shouldFire)
+		end
+
+		sliderLabelSetters[id] = function(newText)
+			text = newText
+			sLabel.Text = text .. ": " .. tostring(currentVal) .. suffix
 		end
 
 		local draggingSlider = nil
 		local function applyX(xPos)
 			local r = math.clamp((xPos - trackBar.AbsolutePosition.X) / math.max(trackBar.AbsoluteSize.X, 1), 0, 1)
-			local val = minVal + (maxVal - minVal) * r
-			setSliderVal(val, true)
+			local v1 = minVal + (maxVal - minVal) * r
+			setSliderVal(v1, true)
 		end
 
 		table.insert(sliderResetters, function(shouldFire)
@@ -3862,6 +4632,7 @@ function YonohubGui.new(options)
 		end)
 
 		sRow.InputBegan:Connect(function(input)
+			if sRow:FindFirstChild("DisabledOverlay") then return end
 			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 				draggingSlider = input
 				applyX(input.Position.X)
@@ -3881,10 +4652,21 @@ function YonohubGui.new(options)
 			end
 		end))
 
-		registerMainItem(sRow, rowHeight, id)
-		repositionMainItems()
+		if loadedFromSave and type(onChange) == "function" then
+			task.defer(safeCall, onChange, currentVal)
+		end
 
-		return id
+		if targetParent == mainPage then
+			registerMainItem(sRow, rowHeight, id)
+			repositionMainItems()
+		end
+
+		return {
+			Id = id,
+			Set = function(_, newVal)
+				setSliderVal(newVal, true)
+			end,
+		}
 	end
 
 	function controller:GetSliderValue(id)
@@ -3907,6 +4689,7 @@ function YonohubGui.new(options)
 				uiScale.Scale = targetScale
 			end)
 		end
+		fireEvent("VisibleChanged", show)
 	end
 
 	function controller:OnDestroy(cb)
@@ -3924,12 +4707,19 @@ function YonohubGui.new(options)
 		if env and env._YonohubGuiInstances and env._YonohubGuiInstances[saveKey] == controller then
 			env._YonohubGuiInstances[saveKey] = nil
 		end
+		if env and env._YonohubGuiActive == controller then
+			env._YonohubGuiActive = nil
+		end
 		for _, conn in ipairs(connections) do
 			pcall(function()
 				conn:Disconnect()
 			end)
 		end
 		table.clear(connections)
+		if activeToast and activeToast.Parent then
+			activeToast:Destroy()
+		end
+		activeToast = nil
 		if gui and gui.Parent then
 			gui:Destroy()
 		end
@@ -3937,6 +4727,176 @@ function YonohubGui.new(options)
 
 	function controller:Unload()
 		self:Destroy()
+	end
+
+	-- === WINDOW & TAB BUILDER ===
+	function controller:CreateWindow(winSettings)
+		winSettings = winSettings or {}
+		if winSettings.Name then
+			titleLabel.Text = tostring(winSettings.Name)
+		end
+		if winSettings.Subtitle then
+			idleSubtitle = tostring(winSettings.Subtitle)
+			refreshVisual()
+		end
+		if type(winSettings.ConfigurationSaving) == "table" and winSettings.ConfigurationSaving.Enabled then
+			if winSettings.ConfigurationSaving.FolderName then
+				configDir = tostring(winSettings.ConfigurationSaving.FolderName)
+			end
+			if winSettings.ConfigurationSaving.FileName then
+				saveKey = tostring(winSettings.ConfigurationSaving.FileName)
+			end
+		end
+		if winSettings.Theme then
+			self:SetTheme(winSettings.Theme, false)
+		end
+
+		local windowObj = {
+			Controller = self,
+			ModifyTheme = function(newTheme)
+				if typeof(newTheme) == "Color3" then
+					return self:SetTheme({ Accent = newTheme }, true)
+				end
+				return self:SetTheme(newTheme, true)
+			end,
+			CreateTab = function(_, tabName, _, _)
+				local tabTitle = tostring(tabName or "Tab")
+				self:AddSection({ Title = tabTitle })
+
+				local tabObj = {}
+
+				function tabObj:CreateSection(secName)
+					return self._ctrl:AddSection({ Title = tostring(secName or "Section") })
+				end
+
+				function tabObj:CreateDivider()
+					return self._ctrl:AddDivider({})
+				end
+
+				function tabObj:CreateLabel(labelText, icon, color, _)
+					if type(labelText) == "table" then
+						return self._ctrl:AddLabel(labelText)
+					end
+					return self._ctrl:AddLabel({
+						Text = tostring(labelText or ""),
+						Icon = icon,
+						Color = color,
+					})
+				end
+
+				function tabObj:CreateParagraph(paraSettings)
+					paraSettings = paraSettings or {}
+					return self._ctrl:AddParagraph({
+						Title = paraSettings.Title,
+						Text = paraSettings.Content or paraSettings.Text,
+					})
+				end
+
+				function tabObj:CreateButton(btnSettings)
+					btnSettings = btnSettings or {}
+					return self._ctrl:AddButton({
+						Id = btnSettings.Id,
+						Label = btnSettings.Name or btnSettings.Label or "Button",
+						ButtonText = btnSettings.ButtonText or "Run",
+						OnClick = btnSettings.Callback or btnSettings.OnClick,
+					})
+				end
+
+				function tabObj:CreateToggle(toggleSettings)
+					toggleSettings = toggleSettings or {}
+					return self._ctrl:AddToggle({
+						Id = toggleSettings.Id or toggleSettings.Flag,
+						Label = toggleSettings.Name or toggleSettings.Label or "Toggle",
+						Default = toggleSettings.CurrentValue ~= nil and toggleSettings.CurrentValue or toggleSettings.Default,
+						Persist = toggleSettings.Flag ~= nil or toggleSettings.Persist == true,
+						OnChange = toggleSettings.Callback or toggleSettings.OnChange,
+					})
+				end
+
+				function tabObj:CreateSlider(sliderSettings)
+					sliderSettings = sliderSettings or {}
+					local rng = sliderSettings.Range or { sliderSettings.Min or 0, sliderSettings.Max or 100 }
+					return self._ctrl:AddSlider({
+						Id = sliderSettings.Id or sliderSettings.Flag,
+						Label = sliderSettings.Name or sliderSettings.Label or "Slider",
+						Min = rng[1],
+						Max = rng[2],
+						Increment = sliderSettings.Increment or 1,
+						Suffix = sliderSettings.Suffix or "",
+						Default = sliderSettings.CurrentValue ~= nil and sliderSettings.CurrentValue or sliderSettings.Default,
+						Persist = sliderSettings.Flag ~= nil or sliderSettings.Persist == true,
+						OnChange = sliderSettings.Callback or sliderSettings.OnChange,
+					})
+				end
+
+				function tabObj:CreateInput(inputSettings)
+					inputSettings = inputSettings or {}
+					return self._ctrl:AddInput({
+						Id = inputSettings.Id or inputSettings.Flag,
+						Label = inputSettings.Name or inputSettings.Label or "Input",
+						Default = inputSettings.CurrentValue or inputSettings.Default or "",
+						Placeholder = inputSettings.PlaceholderText or inputSettings.Placeholder or "Ketik nilai...",
+						Numeric = inputSettings.Numeric == true,
+						ClearOnFocus = inputSettings.RemoveTextAfterFocusLost == true or inputSettings.ClearOnFocus == true,
+						Persist = inputSettings.Flag ~= nil or inputSettings.Persist == true,
+						OnEnter = inputSettings.Callback or inputSettings.OnEnter,
+						OnChange = inputSettings.OnChange,
+					})
+				end
+
+				function tabObj:CreateDropdown(dropSettings)
+					dropSettings = dropSettings or {}
+					local opts = dropSettings.Options or {}
+					local def = type(dropSettings.CurrentOption) == "table" and dropSettings.CurrentOption[1] or (dropSettings.CurrentOption or dropSettings.Default)
+					if dropSettings.MultipleOptions then
+						return self._ctrl:AddMultiDropdown({
+							Id = dropSettings.Id or dropSettings.Flag,
+							Label = dropSettings.Name or dropSettings.Label or "Dropdown",
+							Options = opts,
+							Default = type(dropSettings.CurrentOption) == "table" and dropSettings.CurrentOption or dropSettings.Default,
+							Persist = dropSettings.Flag ~= nil or dropSettings.Persist == true,
+							OnChange = dropSettings.Callback or dropSettings.OnChange,
+						})
+					end
+					return self._ctrl:AddDropdown({
+						Id = dropSettings.Id or dropSettings.Flag,
+						Label = dropSettings.Name or dropSettings.Label or "Dropdown",
+						Options = opts,
+						Default = def,
+						Persist = dropSettings.Flag ~= nil or dropSettings.Persist == true,
+						OnChange = dropSettings.Callback or dropSettings.OnChange,
+					})
+				end
+
+				function tabObj:CreateKeybind(kbSettings)
+					kbSettings = kbSettings or {}
+					return self._ctrl:AddKeybind({
+						Id = kbSettings.Id or kbSettings.Flag,
+						Label = kbSettings.Name or kbSettings.Label or "Keybind",
+						Default = kbSettings.CurrentKeybind or kbSettings.Default or Enum.KeyCode.F,
+						Persist = kbSettings.Flag ~= nil or kbSettings.Persist == true,
+						OnPress = kbSettings.Callback or kbSettings.OnPress,
+						OnChange = kbSettings.OnChange,
+					})
+				end
+
+				function tabObj:CreateColorPicker(cpSettings)
+					cpSettings = cpSettings or {}
+					return self._ctrl:AddColorPicker({
+						Id = cpSettings.Id or cpSettings.Flag,
+						Label = cpSettings.Name or cpSettings.Label or "Color",
+						Default = cpSettings.Color or cpSettings.Default,
+						Persist = cpSettings.Flag ~= nil or cpSettings.Persist == true,
+						OnChange = cpSettings.Callback or cpSettings.OnChange,
+					})
+				end
+
+				tabObj._ctrl = self
+				return tabObj
+			end,
+		}
+
+		return windowObj
 	end
 
 	-- === EVENT SETTING ===
@@ -3992,8 +4952,9 @@ function YonohubGui.new(options)
 	end)
 
 	unloadUiBtn.MouseButton1Click:Connect(function()
-		bounceButton(unloadUiBtn, 0.85)
-		controller:Unload()
+		task.delay(0.15, function()
+			controller:Unload()
+		end)
 	end)
 
 	resetSizeBtn.MouseButton1Click:Connect(function()
@@ -4202,7 +5163,8 @@ function YonohubGui.new(options)
 	end)
 
 	track(UIS.InputBegan:Connect(function(input, processed)
-		if not processed and input.KeyCode == toggleKey then
+		if processed or UIS:GetFocusedTextBox() then return end
+		if input.KeyCode == toggleKey then
 			controller:SetVisible(not root.Visible)
 		end
 	end))
@@ -4211,6 +5173,9 @@ function YonohubGui.new(options)
 		isDestroyed = true
 		if env and env._YonohubGuiInstances and env._YonohubGuiInstances[saveKey] == controller then
 			env._YonohubGuiInstances[saveKey] = nil
+		end
+		if env and env._YonohubGuiActive == controller then
+			env._YonohubGuiActive = nil
 		end
 		for _, conn in ipairs(connections) do
 			pcall(function()
@@ -4221,7 +5186,57 @@ function YonohubGui.new(options)
 	end)
 
 	env._YonohubGuiInstances[saveKey] = controller
+	env._YonohubGuiActive = controller
 	return controller
+end
+
+-- === INTEGRASI LANGSUNG DI YONOHUBGUI (TANPA PANGGIL .new() TERPISAH) ===
+local function getOrCreateDirectController(winSettings)
+	local env = getEnvTable()
+	local active = env._YonohubGuiActive
+	if active and active.ScreenGui and active.ScreenGui.Parent then
+		return active
+	end
+
+	local opts = { AutoFitHeight = true }
+	if type(winSettings) == "table" then
+		if winSettings.Name then opts.Title = tostring(winSettings.Name) end
+		if winSettings.Subtitle then opts.Subtitle = tostring(winSettings.Subtitle) end
+		if winSettings.Theme then opts.Theme = winSettings.Theme end
+		if type(winSettings.ConfigurationSaving) == "table" then
+			if winSettings.ConfigurationSaving.FileName then
+				opts.SaveKey = tostring(winSettings.ConfigurationSaving.FileName)
+			end
+			if winSettings.ConfigurationSaving.FolderName then
+				opts.ConfigFolder = tostring(winSettings.ConfigurationSaving.FolderName)
+			end
+		end
+	end
+
+	return YonohubGui.new(opts)
+end
+
+function YonohubGui:CreateWindow(winSettings)
+	local ctrl = getOrCreateDirectController(winSettings)
+	return ctrl:CreateWindow(winSettings)
+end
+
+function YonohubGui:ModifyTheme(newTheme)
+	local ctrl = getOrCreateDirectController()
+	if typeof(newTheme) == "Color3" then
+		return ctrl:SetTheme({ Accent = newTheme }, true)
+	end
+	return ctrl:SetTheme(newTheme, true)
+end
+
+function YonohubGui:SetVisibility(visibility)
+	local ctrl = getOrCreateDirectController()
+	return ctrl:SetVisibility(visibility)
+end
+
+function YonohubGui:LoadConfiguration()
+	local ctrl = getOrCreateDirectController()
+	return ctrl:LoadConfiguration()
 end
 
 return YonohubGui
